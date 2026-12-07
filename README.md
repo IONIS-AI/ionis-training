@@ -77,8 +77,8 @@ IonisGate (205,621 params)
 
 ### Validate (no ClickHouse needed)
 ```bash
-pip install ionis-validate
-ionis-validate test              # KI7MT 18/18, TST-900 9/11
+uv tool install ionis-validate
+ionis-validate test              # 28 graded: KI7MT 17/17, TST-900 9/11
 ionis-validate predict \
     --tx-grid DN46 --rx-grid JN48 --band 10m \
     --sfi 150 --kp 2 --hour 2 --month 2 --day-of-year 45
