@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# ionis-run <config> [options]  —  the one way to start an IONIS training run.
+#
+# Does what Python in this repository may not (no subprocess): refuses a dirty git tree, records the commit
+# and lockfile, keeps the Mac awake for the whole run, and copies the finished run folder to backed-up
+# storage (9975:/mnt/ionis-models/runs/), verifying the copy by checksum.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+[ $# -ge 1 ] || { echo "usage: ionis-run <config.json> [--seeds 1,2] [--epochs N --fraction F]"; exit 2; }
+
+if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
+  echo "ionis-run: refusing to start: uncommitted changes to tracked files in $REPO" >&2
+  git -C "$REPO" status --short --untracked-files=no >&2
+  exit 1
+fi
+export IONIS_GIT_COMMIT="$(git -C "$REPO" rev-parse HEAD)"
+export IONIS_LOCK_SHA256="$(shasum -a 256 "$HERE/uv.lock" | cut -d' ' -f1)"
+export PYTORCH_ENABLE_MPS_FALLBACK=0
+
+LOG="$(mktemp -t ionis-run)"
+# caffeinate keeps the Mac from sleeping until the run exits.
+caffeinate -dims uv run --frozen --project "$HERE" python "$HERE/ionis_run.py" "$@" 2>&1 | tee "$LOG"
+status=${PIPESTATUS[0]}
+RUN_DIR="$(grep '^RUN_DIR=' "$LOG" | tail -1 | cut -d= -f2-)"
+rm -f "$LOG"
+[ "$status" -eq 0 ] || { echo "ionis-run: run failed (exit $status)"; exit "$status"; }
+
+# Copy to backed-up storage and verify every file by checksum.
+DEST="9975:/mnt/ionis-models/runs/$(basename "$(dirname "$RUN_DIR")")/"
+ssh -o BatchMode=yes 9975 "mkdir -p /mnt/ionis-models/runs/$(basename "$(dirname "$RUN_DIR")")"
+rsync -a --exclude 'checkpoint.pt' "$RUN_DIR" "$DEST"
+( cd "$RUN_DIR" && find . -type f ! -name checkpoint.pt -print0 | sort -z | xargs -0 shasum -a 256 ) > "$RUN_DIR.sha256"
+REMOTE="/mnt/ionis-models/runs/$(basename "$(dirname "$RUN_DIR")")/$(basename "$RUN_DIR")"
+ssh -o BatchMode=yes 9975 "cd '$REMOTE' && find . -type f ! -name checkpoint.pt -print0 | sort -z | xargs -0 sha256sum" \
+  | diff <(sed 's/  */  /' "$RUN_DIR.sha256") - >/dev/null \
+  && echo "ionis-run: run folder copied to $REMOTE and verified" \
+  || { echo "ionis-run: backup copy did NOT verify; the local run folder is the only copy" >&2; exit 3; }
