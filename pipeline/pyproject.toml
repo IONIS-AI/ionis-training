@@ -1,0 +1,16 @@
+[project]
+name = "ionis-pipeline"
+version = "0.1.0"
+description = "IONIS training and evaluation pipeline (ionis-devel planning/IONIS-TRAINING-WORKFLOW.md)"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "torch==2.15.0",
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "duckdb>=1.1",
+    "safetensors>=0.4",
+    "clickhouse-connect>=0.7",  # imported at module level by V22's train_common; never queried here
+]
+
+[tool.uv]
+package = false

@@ -1,0 +1,39 @@
+{
+  "name": "v22-repro",
+  "purpose": "M0b gate: reproduce V22-gamma's training recipe through the pipeline (statistically: its original WSPR sample was unseeded).",
+  "recipe": "versions/v22/config_v22.json",
+  "data": {
+    "snapshot": "ionis-ai/ionis-signatures@v1.0",
+    "root_env": "IONIS_DATA_DIR",
+    "root_default": "~/ionis-data/signatures-v1.0",
+    "where": "avg_sfi > 0",
+    "sample_seed": 0,
+    "sources": [
+      {"name": "wspr", "file": "wspr/wspr_signatures_v2.parquet",
+       "sha256": "7b2cfc1545be8d8060b012b39e1180f7b90b6473388d93458865a434958b471a",
+       "sample_rows": 20000000, "norm_source": "wspr", "upsample": 1},
+      {"name": "rbn_dx", "file": "dxpedition/dxpedition_signatures.parquet",
+       "sha256": "4bb651ac79b19a1e8742e46e53c41ff95ae4a85c4f01f33f1722c79fdbe36dc6",
+       "sample_rows": null, "norm_source": "rbn", "upsample": 50},
+      {"name": "contest", "file": "contest/contest_signatures.parquet",
+       "sha256": "82a39a64ef2ccd9f99589eb90b3f193445fa4321b94371e4de36bb694da93705",
+       "sample_rows": null, "norm_source": "wspr", "upsample": 1}
+    ]
+  },
+  "split": {
+    "kind": "random",
+    "val_fraction": 0.2,
+    "split_seed": 0,
+    "label": "fit (random split of the training data, V22's own method)"
+  },
+  "selection": "best epoch by validation loss (V22's own method; optimistic, labelled as such)",
+  "seeds": [1, 2, 3, 4, 5],
+  "backend": "mps",
+  "expected_params": 205621,
+  "recorded": {
+    "source": "ionis_v22_gamma_meta.json",
+    "val_pearson": 0.4591,
+    "val_rmse_sqrt_huber": 0.8346,
+    "sample_size": 38760089
+  }
+}
