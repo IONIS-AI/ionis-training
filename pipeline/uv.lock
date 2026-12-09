@@ -254,6 +254,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "clickhouse-connect" },
     { name = "duckdb" },
+    { name = "ionis-validate" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pandas" },
@@ -265,10 +266,26 @@ dependencies = [
 requires-dist = [
     { name = "clickhouse-connect", specifier = ">=0.7" },
     { name = "duckdb", specifier = ">=1.1" },
+    { name = "ionis-validate", specifier = "==4.0.5" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "pandas", specifier = ">=2.2" },
     { name = "safetensors", specifier = ">=0.4" },
     { name = "torch", specifier = "==2.15.0" },
+]
+
+[[package]]
+name = "ionis-validate"
+version = "4.0.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "safetensors" },
+    { name = "torch" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ca/5b/8785c93c34447330ba2f3b8802f395ef6d44d5a1450dac2149569e253d29/ionis_validate-4.0.5.tar.gz", hash = "sha256:a70f51ee6f3b8ad9d13ea3be1355fc485e9c45ef724ba446f9f0781caa5f7fd7", size = 818178, upload-time = "2026-12-07T00:38:30.358Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/51/bc/119d08dbd6c9872aebc578b2b83e0c57845c05867de6e48ee20f9a73e3e9/ionis_validate-4.0.5-py3-none-any.whl", hash = "sha256:9c5082d21c3f1e3ba5678b9382eba178b152db563c6abb73f0816a56403f09d4", size = 823548, upload-time = "2026-12-07T00:38:28.696Z" },
 ]
 
 [[package]]
