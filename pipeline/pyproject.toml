@@ -9,7 +9,8 @@ dependencies = [
     "pandas>=2.2",
     "duckdb>=1.1",
     "safetensors>=0.4",
-    "clickhouse-connect>=0.7",  # imported at module level by V22's train_common; never queried here
+    "clickhouse-connect>=0.7",
+    "ionis-validate==4.0.5",    # the published physics tests and V22-gamma checkpoint  # imported at module level by V22's train_common; never queried here
 ]
 
 [tool.uv]
