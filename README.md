@@ -8,17 +8,19 @@ PyTorch training and validation for the **IONIS** (Ionospheric Neural Inference 
 - 205,621 parameters (IonisGate architecture)
 - 17 features: geography, time, solar depression, freq x dark cross-products
 - Trained on 38.7M rows: WSPR (floor) + DXpedition 50x (rare paths) + Contest (ceiling)
-- PhysicsOverrideLayer: deterministic clamp for high-band night closure
+- PhysicsOverrideLayer: deterministic clamps at inference: high bands at night (Rules A and B) and low bands in daylight (Rule C, D-layer absorption)
 - Config-driven: `versions/v22/config_v22.json`
 
 | Metric | Value |
 |--------|-------|
-| Pearson | **+0.492** |
-| RMSE | 0.821σ |
+| Pearson | **+0.459** |
+| RMSE | 0.835σ |
 | KI7MT | 17/17 (with PhysicsOverrideLayer) |
 | TST-900 | 9/11 |
-| SFI sidecar | +0.482σ |
-| Kp sidecar | +3.02σ (distilled) |
+| SFI sidecar | +0.482σ benefit |
+| Kp sidecar | +2.81σ storm cost |
+
+Validation figures are the recorded training run's, as stored in `versions/v22/ionis_v22_gamma_meta.json` (`val_pearson`, `val_rmse`, `sfi_benefit`, `storm_cost`).
 
 ## Repository Structure
 
