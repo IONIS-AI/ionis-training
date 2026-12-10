@@ -117,7 +117,7 @@ install -m 644 requirements-validate.txt %{buildroot}%{_datadir}/%{name}/
 # ── changelog ────────────────────────────────────────────────────────────────
 
 %changelog
-* Mon Sep 22 2026 Bob <bob@ipa.home.arpa> - 4.0.4-1
+* Mon Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.0.4-1
 - Host-neutrality for the shipped scripts. coverage_heatmap.py and
   signature_search.py fell back to CH_HOST 10.60.1.1 -- a point-to-point DAC link
   that exists between two machines here and nowhere else, so as a shipped default
