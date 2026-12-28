@@ -208,7 +208,7 @@ Solar-wind density coverage ending 2026-06-29 is reported.
   (archive-wide M2 checks, past named-case analyses, the D15 production checks that read 2026 counts). A logged
   exposure that shaped the design **invalidates** the affected untouched claim; logging does not undo it.
 - **Preregistration, in two steps:** the primary metrics are committed **before M3** (§11.8). The complete
-  scoring record (the win rule, the frozen candidate checkpoint hashes, the baselines, the scoring configuration,
+  scoring record (the skill criteria, the frozen candidate checkpoint hashes, the baselines, the scoring configuration,
   and the specification and extract checksums) is frozen and committed **after the candidate is trained and
   before the single sealed opening**; its hash goes in the run index.
 - **One atomic scoring:** a single operation at M5 scores every preregistered comparison. The look-log entry is
