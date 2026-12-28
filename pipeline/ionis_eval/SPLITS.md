@@ -3,8 +3,9 @@
 How the evaluation harness defines every split of V28's evaluation, and how the sealed final check set is
 guarded. It implements the training workflow §11.2, §11.3 and §11.5 (ionis-devel
 planning/IONIS-TRAINING-WORKFLOW.md), the plan's M0, and the E2 contract's upstream exclusion. Where this and
-those differ, they govern. Status: **design, accepted (revision 6, with the review's fix applied), 2026-12-28.** Revisions 1–5 were rejected
-by review; the changes answer them point by point (end of file).
+those differ, they govern. Status: **accepted, revision 9 (2026-12-28).** Revision 6 was accepted, then its co-location groups failed at real
+scale (§1, measured); revisions 7–10 replaced them with callsign identities joined at identical locators of fixed sites, after every
+critical finding; revisions 1–5 were rejected by review; the changes answer them point by point (end of file).
 
 ## The principle
 
@@ -40,27 +41,46 @@ site keys, base callsign, and every reported 6-character locator with its dates.
 contract). **The split-assignment map is frozen once, at M0, before any set is drawn**, from station metadata
 that no outcome decides: registry sites and devices (one callsign at one square, never joined: site RULE-2,
 device RULE-1), base-callsign parsing, and the registry's reported 6-character locators. Because the registry's
-evidence includes held-out reports, **every co-location link is checked for invariance**: rebuilt without each
-materialisation's held-out rows, any link (and any group or assignment) that changes is quarantined, not merged.
-**After the freeze, assignments never change:** a newly seen station is grouped by the same rules; if it would
-bridge two frozen groups with different assignments, it and both groups' affected endpoints are quarantined from
-the strict new-station score, and no frozen group is re-assigned. **The same holds for an existing station that
-moves:** any co-location link established after the freeze, by a new station or by an existing one's new
-locator, using the location evidence available within the split concerned, quarantines the affected endpoints
-from the strict new-station score; frozen assignments stay as they are. Every **learned** station statistic stays fold-local (§5).
+evidence includes held-out reports, **every group is checked for invariance**: rebuilt without each
+materialisation's held-out rows, any group or assignment that changes is quarantined from the
+strict score.
+**After the freeze, assignments never change:** a newly seen station is grouped by the same rules; no frozen
+assignment ever changes (bridges and moves: below). Every **learned** station statistic stays fold-local (§5).
 
-**Station groups** (co-location, §11.2): union-find over
-- the same base callsign, in either role, across WSPRnet, WsprDaemon and RBN;
-- two 6-character locators within 15 km, **at any dates** (successive calls on one antenna share a group);
-- one registry device under two names.
-The same rules group stations first seen after the freeze, before the seeded hash assigns them.
+**Station groups** (measured on registry v1's 3,785,225 sites, 2026-12-28; `grouping.build_groups`): a group is a
+**callsign identity** (the base call with the parts that cannot be told from it), joined with every other identity
+that reports an **identical 6-character locator at a fixed site**: one antenna, such as a WebSDR used by many
+listeners under their own callsigns (one locator carries 90 receiving callsigns). A *fixed* site belongs to an
+identity seen at no more than 3 squares, so a balloon or mobile passing a station never links it.
 
-Stations known only by a 4-character square cannot be placed within 15 km of anything, so a different callsign
-in the same or a neighbouring square is a **possible co-location**. It is not merged; instead, rows involving an
-unresolved possible co-location of a held-out group are **left out of the strict new-station score** (they are
-neither trained on nor claimed as unseen). Mobile and portable calls (/P, /M, /MM, /AM) and groups larger than
-`[N]` stations are listed for audit. The map uses only data up to the training cutoff, so later locations or
-outcomes cannot reshape groups.
+Why this rule, measured: distance links percolated (one group of 786,685 sites, driven by balloon callsigns at
+thousands of squares, then by 15 km chaining); a 15 km buffer around held-out stations instead removed 70 % of the
+remaining precise receivers (42 % even at 5 km), because receivers cluster in cities and at shared hubs; and
+identical-locator links among fixed sites give a largest group of 44,590 sites and drop nobody: a hub is held out or
+trained on whole. Nearby but different antennas are not one station; their shared ionosphere is the path blocks'
+concern (§3), not the station split's.
+
+**The strict new-station score** is on rows whose **both** ends are held out and precisely located (the same rule
+for VOACAP's raw-dB comparison). It claims **unseen callsign identities and the antennas they share by locator.**
+The same antenna reported at a different subsquare, or by a station that gives only its square, cannot be detected:
+that is a stated limit. A held-out station known only by its square is still held out of training in every role,
+and its rows are scored in a separate, labelled population. Mobile and portable calls and the largest groups are
+listed for audit. Groups use only data up to the training cutoff.
+
+**Bridges and moves after the freeze:** a new identity tie (VP2V/K1A) that would join two frozen groups with
+different assignments quarantines both groups' endpoints from the strict score; a station that moves, or a newly
+seen one, that starts reporting the locator of another group whose rows were already fitted or used in
+selection quarantines its strict endpoints, since removing them from then on cannot undo the exposure. **The reverse move too:** each development
+materialisation checks its own fitting **and selection** rows' locators (split-local evidence, the development
+hold-out included) against the sealed groups' locators; a development station that starts reporting a sealed
+group's locator has those rows excluded upstream, and if selection has already used them, the affected sealed
+endpoints are quarantined from the strict score. No frozen
+assignment ever changes.
+
+**Feasibility, measured before freezing** (pre-cutoff evidence only): the fitting rows each fold and the sealed
+exclusion retain after the groups, DC4/DC5 and the invariance checks, and the strict both-ends yield of
+the sealed set. Shortfalls go to KI7MT as an M0 amendment, never a silent change. Sensitivity in development (§11.5): groups with the
+fixed limit at 2 and 5 squares.
 
 **De-duplication** happens in E2 before trial construction (E2 contract). E2 guarantees the segment and mode
 fields it is keyed on; RBN and contest joins, and how an ambiguous match is resolved, are defined before those
@@ -205,9 +225,6 @@ buffers go in its run folder, with the reconciliation kept **separately** for fi
 (exposure audit, 2026-02-22 on, training-only calibration), the workflow's baseline rules (§11.7–11.8) and the
 pre-retrain reporting distinction (§11.5) apply unchanged.
 
-**Quarantined links:** a possible co-location the frozen map cannot resolve (a 4-character-only station beside
-a different callsign) keeps both stations out of the strict new-station score in any split that holds either out.
-
 **Sealed score populations:** every sealed row is scored once, in the sealed-period population; its tags (on a
 sealed path; both ends in sealed stations; one end) define reported subsets, which never double-count into the
 headline. VK9XY and CQ WW CW 2026 overlap in time; their shared
@@ -290,3 +307,18 @@ evidence is de-duplicated before either is scored. Effective sample sizes use we
 
 Binding review by the top Codex Astra tier at maximum effort, read-only, six rounds: REJECT ×5, then ACCEPT WITH
 FIXES (one high: an existing station moving onto another's antenna after the freeze), fixed in §1.
+
+## Revisions 7–10: measured at scale
+
+Revision 6's union-find groups (same base call, same 6-character locator, 15 km) were accepted on paper and failed
+on registry v1: one group of 786,685 sites, and 94.7 % of sites quarantined (most sites report only a square, and
+almost every square has another station). A 15 km buffer then removed 70 % of the remaining precise
+receivers. §1 now joins callsign identities at identical 6-character locators of fixed sites (largest group 44,590,
+nobody dropped); 99.2 % of the Tier A receivers have a 6-character locator.
+
+**Note:** the at-scale measurements above were read from registry v1, which spans all years. That is station
+metadata used to choose a code rule; the model has not been trained or tuned on any of it, so the sealed set is
+unaffected (KI7MT, 2026-12-28). The feasibility figures are re-measured on pre-cutoff evidence before freezing.
+
+**Governing documents amended with this revision:** workflow §11.2 (co-located stations share a fold: identities joined at identical locators), plan M0 and the E2 contract: ionis-devel
+PR.
