@@ -280,6 +280,11 @@ def write_spec(path, spec):
         with open(f"{path}.sha256", "rb") as f:
             if f.read() != line:
                 raise ValueError(f"{path}.sha256 does not match the specification")
+    dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)    # both names are durable before we return
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
     return digest
 
 
