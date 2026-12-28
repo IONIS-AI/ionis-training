@@ -27,6 +27,8 @@ def brier(p, y):
 
 
 def brier_terms(p, y, bins=10):
+    if not isinstance(bins, int) or bins < 1:
+        raise ValueError("bins must be a positive integer")
     p, y = _rows(p, y)
     brier(p, y)
     groups = {}
@@ -58,12 +60,12 @@ def db_error(predicted, measured):
 
 def pearson(x, y):
     x, y = _rows(x, y)
-    mx, my = sum(x) / len(x), sum(y) / len(y)
-    sxy = sum((a - mx) * (b - my) for a, b in zip(x, y))
-    sxx, syy = sum((a - mx) ** 2 for a in x), sum((b - my) ** 2 for b in y)
-    if sxx == 0 or syy == 0:
+    if all(a == x[0] for a in x) or all(b == y[0] for b in y):
         raise ValueError("constant input")
-    return sxy / math.sqrt(sxx * syy)
+    mx, my = sum(x) / len(x), sum(y) / len(y)
+    sx = math.sqrt(sum((a - mx) ** 2 for a in x))
+    sy = math.sqrt(sum((b - my) ** 2 for b in y))
+    return sum(((a - mx) / sx) * ((b - my) / sy) for a, b in zip(x, y))
 
 
 def crps_gaussian(mu, sigma, y):
@@ -84,6 +86,14 @@ def crps_quantiles(quantile_rows, y):
     (y,) = _rows(y)
     if len(quantile_rows) != len(y):
         raise ValueError("one row of quantiles per outcome")
+    rows = [[float(q) for q in row] for row in quantile_rows]
+    width = len(rows[0])
+    for row in rows:
+        if len(row) != width or width == 0:
+            raise ValueError("every row needs the same, nonzero number of quantiles")
+        if not all(math.isfinite(q) for q in row) or any(b < a for a, b in zip(row, row[1:])):
+            raise ValueError("quantiles must be finite and non-decreasing")
+    quantile_rows = rows
     total = 0.0
     for row, v in zip(quantile_rows, y):
         k = len(row)

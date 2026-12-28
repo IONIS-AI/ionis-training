@@ -122,6 +122,8 @@ def pearson(x, y):
     """Correlation (the primary cross-source unseen-region score, §11.8). Undefined, and refused, when either
     side is constant."""
     x, y = _arrays(x, y)
+    if (x == x[0]).all() or (y == y[0]).all():          # before centring: a rounded mean fakes variance
+        raise ValueError("correlation is undefined for a constant input")
     xm, ym = x - x.mean(), y - y.mean()
     sx, sy = np.sqrt(np.sum(xm ** 2)), np.sqrt(np.sum(ym ** 2))
     if sx == 0 or sy == 0:

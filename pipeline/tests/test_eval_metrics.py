@@ -81,6 +81,11 @@ check("db sd of one row, checker", C.db_error([2], [0])["sd_db"], None)
 check("pearson linear", M.pearson([1, 2, 3], [2, 4, 6]), 1.0)
 check("pearson anti", M.pearson([1, 2, 3], [3, 2, 1]), -1.0)
 refuses("pearson with a constant side", lambda: M.pearson([1, 1, 1], [1, 2, 3]))
+# review round 2: a constant 0.1 has a rounded mean, so centring faked variance and read r = 1
+refuses("pearson constant 0.1", lambda: M.pearson([0.1] * 3, [0.1] * 3))
+refuses("pearson constant 0.1, checker", lambda: C.pearson([0.1] * 3, [0.1] * 3))
+check("pearson at 1e100, checker", C.pearson([0, 1e100], [0, 1e100]), 1.0, tol=1e-12)
+check("pearson at 1e-100, checker", C.pearson([0, 1e-100], [0, 1e-100]), 1.0, tol=1e-12)
 
 # CRPS of N(0, 1) at its mean: 2φ(0) − 1/√π = 0.2336949…
 check("crps gaussian at the mean", M.crps_gaussian([0], [1], [0]), 2 / math.sqrt(2 * math.pi) - 1 / math.sqrt(math.pi))
@@ -140,6 +145,11 @@ refuses("checker: empty predictions", lambda: C.crps_gaussian([], [], [1]))
 refuses("checker: fewer forecasts than outcomes", lambda: C.brier([0, 1], [0]))
 refuses("checker: negative sigma", lambda: C.crps_gaussian([0], [-1], [0]))
 refuses("checker: NaN", lambda: C.db_error([float("nan")], [0]))
+refuses("checker: quantiles, empty row", lambda: C.crps_quantiles([[]], [1]))
+refuses("checker: quantiles, crossed", lambda: C.crps_quantiles([[2, 0]], [1]))
+refuses("checker: quantiles, NaN", lambda: C.crps_quantiles([[float("nan")]], [1]))
+refuses("checker: quantiles, ragged rows", lambda: C.crps_quantiles([[0, 1], [0]], [1, 1]))
+refuses("checker: zero bins", lambda: C.brier_terms([0, 1], [0, 1], bins=0))
 
 # Independent recomputation agrees on random data
 rng = np.random.default_rng(20261228)
