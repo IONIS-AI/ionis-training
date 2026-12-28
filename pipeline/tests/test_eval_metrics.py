@@ -54,17 +54,33 @@ check("overconfident brier", d["brier"], 0.41)
 
 check("skill: half the reference's score", M.skill(0.1, 0.2), 0.5)
 refuses("skill against a perfect reference", lambda: M.skill(0.1, 0.0))
+refuses("skill against an infinite reference", lambda: M.skill(1, float("inf")))
+refuses("skill of a NaN score", lambda: M.skill(float("nan"), 1))
 
 rd = M.reliability_diagram(p, y)
 check("reliability diagram bin 2 count", rd[2]["n"], 10)
 check("reliability diagram bin 2 observed", rd[2]["observed"], 0.2)
 check("reliability diagram empty bin", rd[5]["observed"], None)
+# review finding: 0.29 × 100 = 28.999…, so 0.289 and 0.29 shared bin 28 and resolution read 0 instead of 0.25
+d = M.brier_decomposition([0.289, 0.29], [0, 1], bins=100)
+check("bin edge: 0.29 opens its own bin, resolution", d["resolution"], 0.25)
+check("bin edge, checker", C.brier_terms([0.289, 0.29], [0, 1], bins=100)["resolution"], 0.25)
+check("p = 1.0 lands in the last bin", M.reliability_diagram([1.0], [1])[9]["n"], 1)
+refuses("zero bins", lambda: M.brier_decomposition([0.5], [1], bins=0))
 
 # dB: predicted minus measured of (+2, −2, +3, +1): bias 1, deviations (1, −3, 2, 0) so SD √(14/3), RMSE √(18/4)
 e = M.db_error([2, -2, 3, 1], [0, 0, 0, 0])
 check("db bias", e["bias_db"], 1.0)
 check("db sd", e["sd_db"], math.sqrt(14 / 3))
 check("db rmse", e["rmse_db"], math.sqrt(4.5))
+# review finding: one row has no sample SD (P.1148-1 divides by n − 1)
+check("db sd of one row is undefined", M.db_error([2], [0])["sd_db"], None)
+check("db sd of one row, checker", C.db_error([2], [0])["sd_db"], None)
+
+# Correlation: perfectly linear, anti-linear, and constant (undefined)
+check("pearson linear", M.pearson([1, 2, 3], [2, 4, 6]), 1.0)
+check("pearson anti", M.pearson([1, 2, 3], [3, 2, 1]), -1.0)
+refuses("pearson with a constant side", lambda: M.pearson([1, 1, 1], [1, 2, 3]))
 
 # CRPS of N(0, 1) at its mean: 2φ(0) − 1/√π = 0.2336949…
 check("crps gaussian at the mean", M.crps_gaussian([0], [1], [0]), 2 / math.sqrt(2 * math.pi) - 1 / math.sqrt(math.pi))
@@ -74,19 +90,27 @@ check("crps gaussian scales with sigma", M.crps_gaussian([0], [3], [0]),
 # a point forecast: CRPS → absolute error as σ → 0
 check("crps gaussian, tiny sigma = absolute error", M.crps_gaussian([0], [1e-9], [2.5]), 2.5, tol=1e-6)
 refuses("crps gaussian with sigma 0", lambda: M.crps_gaussian([0], [0], [0]))
+# review finding: sigma 1e-310 overflowed z to infinity and the score with it; the score is |y − μ| = 1
+check("crps gaussian, sigma 1e-310, finite", M.crps_gaussian([0], [1e-310], [1]), 1.0, tol=1e-12)
+check("crps gaussian, sigma 1e-310, checker", C.crps_gaussian([0], [1e-310], [1]), 1.0, tol=1e-12)
 
-# CRPS from quantiles converges to the closed form: 99 levels of N(0, 1) at a spread of outcomes
-levels = np.arange(1, 100) / 100
+# CRPS from quantiles converges to the closed form: the 100-level midpoint grid of N(0, 1), outcomes spread out
+levels = (np.arange(1, 101) - 0.5) / 100
 from statistics import NormalDist  # noqa: E402
 qs = np.array([NormalDist().inv_cdf(t) for t in levels])
 ys = np.linspace(-2, 2, 41)
 cq = M.crps_quantiles(levels, np.tile(qs, (ys.size, 1)), ys)
 cg = M.crps_gaussian(np.zeros_like(ys), np.ones_like(ys), ys)
-check("crps quantiles within 2 % of the closed form", cq / cg, 1.0, tol=0.02)
-# a point forecast as quantiles: every level the same value → twice the pinball mean = absolute error
-check("crps quantiles, all at one value = absolute error", M.crps_quantiles([0.25, 0.5, 0.75], [[1, 1, 1]], [3]), 2.0)
+check("crps quantiles within 1 % of the closed form", cq / cg, 1.0, tol=0.01)
+# a point forecast as quantiles: every level the same value → exactly the absolute error (midpoint rule on a line)
+check("crps quantiles, all at one value = absolute error", M.crps_quantiles([1 / 6, 0.5, 5 / 6], [[1, 1, 1]], [3]), 2.0)
+# review finding: uneven levels (.1, .2, .9) scored a point forecast 0.8 against a true 1.0; now refused
+refuses("crps quantiles off the midpoint grid", lambda: M.crps_quantiles([.1, .2, .9], [[0, 0, 0]], [1]))
+refuses("crps quantiles with no levels", lambda: M.crps_quantiles([], [[]], [1]))
+refuses("crps quantiles crossed", lambda: M.crps_quantiles([0.25, 0.75], [[2, 0]], [1]))
+refuses("crps quantiles non-finite", lambda: M.crps_quantiles([0.5], [[float("inf")]], [1]))
 
-check("coverage", M.coverage([0, 0, 0, 0], [1, 1, 1, 1], [0.5, 1, 2, -1]), 0.5)
+check("coverage, closed interval", M.coverage([0, 0, 0, 0], [1, 1, 1, 1], [0.5, 1, 2, 0]), 0.75)
 refuses("coverage with lower above upper", lambda: M.coverage([2], [1], [1]))
 
 # Contingency a=10, b=5, c=5, d=80: POD 2/3, FAR 1/3, F 5/85, Peirce 2/3 − 1/17,
@@ -109,6 +133,13 @@ refuses("NaN forecast", lambda: M.brier([float("nan")], [1]))
 refuses("length mismatch", lambda: M.db_error([1, 2], [1]))
 refuses("probability above 1", lambda: M.brier([1.2], [1]))
 refuses("outcome not 0/1", lambda: M.brier([0.5], [2]))
+refuses("infinite input", lambda: M.db_error([float("inf")], [0]))
+
+# The checker validates its own inputs (review finding: it scored missing predictions as perfect)
+refuses("checker: empty predictions", lambda: C.crps_gaussian([], [], [1]))
+refuses("checker: fewer forecasts than outcomes", lambda: C.brier([0, 1], [0]))
+refuses("checker: negative sigma", lambda: C.crps_gaussian([0], [-1], [0]))
+refuses("checker: NaN", lambda: C.db_error([float("nan")], [0]))
 
 # Independent recomputation agrees on random data
 rng = np.random.default_rng(20261228)
@@ -124,6 +155,12 @@ for k in ("bias_db", "sd_db", "rmse_db"):
     check(f"check: {k}", ec[k], e[k], tol=1e-9)
 mu, sg = rng.normal(size=2000), rng.uniform(0.5, 3, size=2000)
 check("check: crps gaussian", C.crps_gaussian(mu, sg, me[:2000]), M.crps_gaussian(mu, sg, me[:2000]), tol=1e-9)
+check("check: pearson", C.pearson(pr, me), M.pearson(pr, me), tol=1e-12)
+lv = (np.arange(1, 20) - 0.5) / 19
+qr = np.sort(rng.normal(size=(500, 19)), axis=1)
+check("check: crps quantiles", C.crps_quantiles(qr.tolist(), me[:500]), M.crps_quantiles(lv, qr, me[:500]), tol=1e-9)
+lo, hi = pr[:2000] - 3, pr[:2000] + 3
+check("check: coverage", C.coverage(lo, hi, me[:2000]), M.coverage(lo, hi, me[:2000]), tol=0)
 
 print(f"\n{len(failures)} failures" if failures else "\nall pass")
 sys.exit(1 if failures else 0)
