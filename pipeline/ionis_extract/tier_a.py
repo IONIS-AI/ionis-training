@@ -82,7 +82,7 @@ FREQUENCIES = """
                            'main') AS segment,
                    toString(mode) AS mode, upper(replaceRegexpOne(toString(rx_call), '[/_-].*$', '')) AS rx,
                    assumeNotNull(frequency_hz) AS freq
-            FROM wspr.silver
+            FROM {silver_db:Identifier}.silver
             WHERE timestamp >= toDateTime({day_from:Date}, 'UTC')
               AND timestamp < toDateTime({day_to:Date}, 'UTC') + INTERVAL 1 DAY
               AND frequency_precision = 'Hz' AND frequency_hz IS NOT NULL AND mode IN ('WSPR-2', 'FST4W-120')
@@ -90,7 +90,7 @@ FREQUENCIES = """
             UNION ALL
             SELECT toString(tx_call), time, band, toString(segment), toString(mode),
                    upper(replaceRegexpOne(toString(rx_sign), '[/_-].*$', '')), frequency_hz
-            FROM wspr.wsprdaemon_silver
+            FROM {wd_db:Identifier}.wsprdaemon_silver
             WHERE time >= toDateTime({day_from:Date}, 'UTC') AND time < toDateTime({day_to:Date}, 'UTC') + INTERVAL 1 DAY
               AND mode IN ('WSPR-2', 'FST4W-120') AND frequency_hz > 0
         )
@@ -121,7 +121,7 @@ OWN = """
     SELECT toString(rx_sign) AS rx_sign, toString(rx_id) AS rx_id, toString(ifNull(rx_grid, '')) AS sq,
            toString(tx_call) AS tx_call, time, band, toString(segment) AS segment, toString(mode) AS mode,
            toUInt32(count()) AS n
-    FROM wspr.wsprdaemon_silver
+    FROM {wd_db:Identifier}.wsprdaemon_silver
     WHERE time >= toDateTime({day_from:Date}, 'UTC') AND time < toDateTime({day_to:Date}, 'UTC') + INTERVAL 1 DAY
     GROUP BY rx_sign, rx_id, sq, tx_call, time, band, segment, mode
 """
@@ -131,7 +131,7 @@ OWN = """
 OWN_ANY = """
     SELECT toString(rx_sign) AS rx_sign, toString(rx_id) AS rx_id, toString(tx_call) AS tx_call, time, band,
            toString(segment) AS segment, toString(mode) AS mode, toUInt32(count()) AS n
-    FROM wspr.wsprdaemon_silver
+    FROM {wd_db:Identifier}.wsprdaemon_silver
     WHERE time >= toDateTime({day_from:Date}, 'UTC') AND time < toDateTime({day_to:Date}, 'UTC') + INTERVAL 1 DAY
     GROUP BY rx_sign, rx_id, tx_call, time, band, segment, mode
 """
@@ -144,7 +144,9 @@ def _geo(fn, *args):
     return call, cond
 
 
-def build_query(opportunity_sql, health_sql):
+def build_query(opportunity_sql, health_sql, where=None):
+    """The day's Tier A query. `where`, if given, is a condition on the trials (o.*) that drops pairs before they are
+    written: the sealed paths' candidate pairs, for a training extract (exclusion.py)."""
     opp, opp_settings = _strip_settings(opportunity_sql)
     hl, _ = _strip_settings(health_sql)
     if "join_use_nulls = 0" not in opp_settings:
@@ -203,6 +205,7 @@ ALL LEFT JOIN (SELECT 1 AS matched, * FROM ({FREQ_EXCL})) AS fx
 ALL LEFT JOIN (SELECT 1 AS matched, * FROM ({FREQ_ALL})) AS fa
     ON fa.tx_call = o.tx_call AND fa.time = o.cycle AND fa.band = o.band AND fa.segment = toString(o.segment)
    AND fa.mode = toString(o.mode)
+{"WHERE " + where if where else ""}
 ORDER BY cycle, trial_key
 SETTINGS join_use_nulls = 0, join_algorithm = 'default', output_format_parquet_compression_method = 'zstd',
          output_format_parquet_row_group_size = 1000000,
@@ -261,13 +264,13 @@ def _final(tmp, path):
     return n
 
 
-def extract_day(client, root, day, split, query):
+def extract_day(client, root, day, split, query, databases=None):
     """Write one UTC day's trials, inside `split` = (from, to), to Parquet; return (path, rows, counts)."""
     gap_build = client.query(GAP_BUILD, parameters={"day": day}).result_rows[0][0]
     if not gap_build:
         raise RuntimeError(f"{day}: no published silver year names a gap-register build")
     params = {"day_from": day, "day_to": day, "split_from": split[0], "split_to": split[1],
-              "build_id": int(gap_build), **DATABASES}
+              "build_id": int(gap_build), **(databases or DATABASES)}
     path = day_path(root, day)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".parquet.tmp")
