@@ -19,10 +19,12 @@ exactly the eligible spots (counted from wspr.silver alone, with no join that co
 every one with geometry and a segment. A spot whose pair has no geometry row would get NULLs (join_use_nulls;
 ClickHouse's default fills zeros, a 0 km path that looks real), and the extract refuses it.
 
-Not here yet: the solar join, and the upstream exclusion of sealed stations and paths (their own parts).
+`extract` here is for testing only: it reads every station, the sealed ones too. A training extract is
+exclusion_b.extract, which removes the sealed stations and paths first. Not here yet: the solar join (its own part).
 """
 
 import hashlib
+import subprocess
 from pathlib import Path
 
 from . import manifest
@@ -34,8 +36,8 @@ DAY = "toDateTime({day:Date}, 'UTC') AS t0, t0 + INTERVAL 1 DAY AS t1"
 # WsprDaemon's own segment for the spots it linked that day: one selected link per spot (checked in COUNTS)
 LINKED = """
     SELECT assumeNotNull(k.spot_id) AS spot_id, toString(w.segment) AS segment
-    FROM wspr.wsprdaemon_link AS k
-    INNER JOIN wspr.wsprdaemon_silver AS w USING (time, rx_sign, rx_id, tx_sign, wd_band)
+    FROM {link_db:Identifier}.wsprdaemon_link AS k
+    INNER JOIN {wd_db:Identifier}.wsprdaemon_silver AS w USING (time, rx_sign, rx_id, tx_sign, wd_band)
     WHERE k.link = 'selected' AND k.time >= t0 AND k.time < t1 AND w.time >= t0 AND w.time < t1
 """
 
@@ -81,30 +83,48 @@ COLUMNS = f"""
     s.group_versions, s.alias_suspect, s.is_singleton, s.crowding
 """
 
-QUERY = f"""
+DATABASES = {"silver_db": "wspr", "wd_db": "wspr", "link_db": "wspr"}   # path_geometry holds no spot: always wspr's
+
+# A row with an end no station is named for (a placeholder or multi-field receiver, wspr.live's wrong receiver
+# locator, a hashed transmitter): a training extract leaves it out, as Tier A does (exclusion_b.py)
+NO_STATION = "(s.tx_code IS NULL OR s.rx_code IS NULL)"
+
+
+def build_query(coded=False):
+    """The day's Tier B query; `coded` keeps only the spots whose both ends have a station code."""
+    return _QUERY + (f"  AND NOT {NO_STATION}\n" if coded else "") + _TAIL
+
+
+_QUERY = f"""
 WITH {DAY}
 SELECT {COLUMNS}
-FROM wspr.silver AS s
+FROM {{silver_db:Identifier}}.silver AS s
 LEFT JOIN ({LINKED}) AS l ON l.spot_id = s.spot_id
 LEFT JOIN wspr.path_geometry AS g ON g.tx_grid = s.tx_grid AND g.rx_grid = s.rx_grid
 WHERE s.timestamp >= t0 AND s.timestamp < t1 AND s.mode != 'unknown'
   AND (l.spot_id IS NOT NULL OR NOT ({UNRESOLVED}))
-ORDER BY s.timestamp, s.spot_id
+"""
+
+_TAIL = """ORDER BY s.timestamp, s.spot_id
 SETTINGS join_use_nulls = 1, output_format_parquet_compression_method = 'zstd',
          output_format_parquet_row_group_size = 1000000
 """
 
-# Counted from wspr.silver alone (membership tests, no join that could multiply a spot)
+QUERY = build_query()
+
+# Counted from silver alone (membership tests, no join that could multiply a spot)
 COUNTS = f"""
 WITH {DAY}
 SELECT count() AS silver_rows,
        countIf(s.mode = 'unknown') AS mode_unknown,
        countIf(s.mode != 'unknown' AND s.spot_id NOT IN (SELECT spot_id FROM ({LINKED})) AND {UNRESOLVED}) AS segment_unresolved,
+       countIf(s.mode != 'unknown' AND {NO_STATION}
+               AND NOT (s.spot_id NOT IN (SELECT spot_id FROM ({LINKED})) AND {UNRESOLVED})) AS no_station_code,
        (SELECT count() - uniqExact(spot_id) FROM ({LINKED})) AS linked_duplicates,
-       (SELECT count() FROM wspr.wsprdaemon_link AS k
+       (SELECT count() FROM {{link_db:Identifier}}.wsprdaemon_link AS k
         WHERE k.link = 'selected' AND k.spot_id IS NOT NULL AND k.time >= t0 AND k.time < t1)
          - (SELECT count() FROM ({LINKED})) AS linked_orphans
-FROM wspr.silver AS s
+FROM {{silver_db:Identifier}}.silver AS s
 WHERE s.timestamp >= t0 AND s.timestamp < t1
 """
 
@@ -112,6 +132,16 @@ GEOMETRY_KEYS = "SELECT count() AS rows, count() - uniqExact(tx_grid, rx_grid) A
 REGISTRY = "SELECT max(registry_version) FROM station.site"
 
 QUERY_SHA256 = hashlib.sha256((QUERY + COUNTS + GEOMETRY_KEYS).encode()).hexdigest()
+
+
+def core_provenance(core_dir, *scripts):
+    """The ionis-core commit and each script's SHA-256; refused if a script has uncommitted changes."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(core_dir), *args], capture_output=True, text=True, check=True).stdout.strip()
+    if git("status", "--porcelain", "--", *scripts):
+        raise ValueError(f"the silver scripts in {core_dir} have uncommitted changes: extract from a clean checkout")
+    return {"ionis_core_commit": git("rev-parse", "HEAD"),
+            "queries": {n: hashlib.sha256((Path(core_dir) / n).read_bytes()).hexdigest() for n in scripts}}
 
 
 def day_path(root, day):
@@ -130,11 +160,12 @@ def _file_checks(path):
         con.close()
 
 
-def extract_day(client, root, day):
-    """Write one UTC day's Tier B rows to Parquet; return (path, rows, counts). Refuses a file that isn't exactly
+def extract_day(client, root, day, databases=None, coded=False):
+    """Write one UTC day's Tier B rows to Parquet; return (path, rows, counts). `coded` leaves out the spots with an
+    end no station is named for. Refuses a file that isn't exactly
     the day's eligible spots, each once, with geometry and a segment."""
-    params = {"day": day}
-    names = ("silver_rows", "mode_unknown", "segment_unresolved", "linked_duplicates", "linked_orphans")
+    params = {"day": day, **(databases or DATABASES)}
+    names = ("silver_rows", "mode_unknown", "segment_unresolved", "no_station_code", "linked_duplicates", "linked_orphans")
     counts = dict(zip(names, client.query(COUNTS, parameters=params).result_rows[0]))
     if counts["linked_duplicates"]:
         raise RuntimeError(f"{day}: {counts['linked_duplicates']} spots have more than one selected WsprDaemon link")
@@ -142,10 +173,12 @@ def extract_day(client, root, day):
         # a selected link with no WsprDaemon spot would silently fall back to the frequency rule
         raise RuntimeError(f"{day}: {counts['linked_orphans']} selected WsprDaemon links don't resolve to a spot")
     eligible = counts["silver_rows"] - counts["mode_unknown"] - counts["segment_unresolved"]
+    if coded:
+        eligible -= counts["no_station_code"]
     path = day_path(root, day)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".parquet.tmp")
-    with client.raw_stream(QUERY, parameters=params, fmt="Parquet") as stream, open(tmp, "wb") as f:
+    with client.raw_stream(build_query(coded), parameters=params, fmt="Parquet") as stream, open(tmp, "wb") as f:
         for block in iter(lambda: stream.read(1 << 20), b""):
             f.write(block)
     rows, distinct, no_geometry, no_segment = _file_checks(tmp)
@@ -195,7 +228,7 @@ def extract(client, root, days, spec_version, today, extra=None):
             "excluded": {"mode_unknown": totals["mode_unknown"], "segment_unresolved": totals["segment_unresolved"]},
             "settling": {"window_days": SETTLE_DAYS, "as_of": str(today),
                          "days_still_settling": [str(d) for d in days if d.toordinal() > cut]},
-            "station_registry_version": int(registry_version)}
+            "station_registry_version": int(registry_version), "sealed_exclusions": "not applied (testing only)"}
     clash = set(extra or {}) & set(info)
     if clash:
         raise ValueError(f"extra fields may not replace {sorted(clash)}")
