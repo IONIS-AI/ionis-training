@@ -31,7 +31,7 @@ check("the join semantics opportunity needs are applied to the whole", "SETTINGS
 outer = q[q.index("SELECT\n    cityHash64"):q.index("\nFROM (")]
 check("no callsign column in the outer select", any(f"AS {c}," in outer for c in ("rx_sign", "rx_id", "tx_call")), False)
 check("decodes_24h has the trial's own spots taken out", "h.decodes_24h - w.n" in outer, True)
-check("the check-only columns are the ones dropped", set(A.DROP), {"trial_key", "_fo", "_own", "_own_any"})
+check("the check-only columns are the ones dropped", set(A.DROP), {"trial_key", "_own", "_own_any"})
 
 try:
     A.build_query("SELECT 1\nSETTINGS join_use_nulls = 1", "SELECT 1")

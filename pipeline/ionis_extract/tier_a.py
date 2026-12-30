@@ -99,6 +99,22 @@ FREQUENCIES = """
     GROUP BY tx_call, time, band, segment, mode
 """
 
+# The median of every receiver's frequency for the transmission (a receiver that didn't decode it is the 95 %
+# case: the others are all of them), and, for each receiver that did, the median of the rest. Same answer as
+# filtering each trial's array, as two scalar lookups instead of copying an array onto every trial.
+FREQ_ALL = f"""
+    SELECT tx_call, time, band, segment, mode, arraySort(arrayMap(x -> x.2, fr)) AS s,
+           s[intDiv(length(s) + 1, 2)] AS median_hz, s[-1] - s[1] AS spread_hz, toUInt16(length(s)) AS n
+    FROM ({FREQUENCIES})
+"""
+FREQ_EXCL = f"""
+    SELECT tx_call, time, band, segment, mode, rx,
+           arraySort(arrayMap(x -> x.2, arrayFilter(x -> x.1 != rx, fr))) AS s,
+           if(empty(s), NULL, toNullable(s[intDiv(length(s) + 1, 2)])) AS median_hz,
+           if(empty(s), NULL, toNullable(s[-1] - s[1])) AS spread_hz, toUInt16(length(s)) AS n
+    FROM ({FREQUENCIES}) ARRAY JOIN arrayMap(x -> x.1, fr) AS rx
+"""
+
 # The receiver's own WsprDaemon spots of each transmission: receiver_health's decodes_24h counts every spot of the
 # device (rx_sign, rx_id at its square), the trial's own decode included, so E2 subtracts these from it
 OWN = """
@@ -165,10 +181,10 @@ SELECT
     if(h.decodes_24h IS NULL, NULL, toNullable(toUInt32(h.decodes_24h - w.n))) AS decodes_24h,
     w.n AS _own, wa.n AS _own_any,
     h.dt_recent_n AS dt_recent_n, h.dt_recent_median AS dt_recent_median,
-    arraySort(arrayMap(x -> x.2, arrayFilter(x -> x.1 != {BASE}, f.fr))) AS _fo,
-    if(empty(_fo), NULL, toNullable(_fo[intDiv(length(_fo) + 1, 2)])) AS frequency_hz,
-    if(empty(_fo), NULL, toNullable(_fo[-1] - _fo[1])) AS frequency_spread_hz,
-    toUInt16(length(_fo)) AS frequency_n,
+    -- the target among the transmission's decoders: the median of the rest; otherwise: the median of all
+    if(fx.matched = 1, fx.median_hz, if(fa.matched = 1, toNullable(fa.median_hz), NULL)) AS frequency_hz,
+    if(fx.matched = 1, fx.spread_hz, if(fa.matched = 1, toNullable(fa.spread_hz), NULL)) AS frequency_spread_hz,
+    toUInt16(if(fx.matched = 1, fx.n, if(fa.matched = 1, fa.n, 0))) AS frequency_n,
     {", ".join(g.values())},
     {", ".join(feats)}
 FROM ({opp}) AS o
@@ -181,12 +197,19 @@ ALL LEFT JOIN ({OWN}) AS w
 ALL LEFT JOIN ({OWN_ANY}) AS wa
     ON wa.rx_sign = o.rx_sign AND wa.rx_id = o.rx_id AND wa.tx_call = o.tx_call AND wa.time = o.cycle
    AND wa.band = o.band AND wa.segment = toString(o.segment) AND wa.mode = toString(o.mode)
-ALL LEFT JOIN ({FREQUENCIES}) AS f
-    ON f.tx_call = o.tx_call AND f.time = o.cycle AND f.band = o.band AND f.segment = toString(o.segment)
-   AND f.mode = toString(o.mode)
+ALL LEFT JOIN (SELECT 1 AS matched, * FROM ({FREQ_EXCL})) AS fx
+    ON fx.tx_call = o.tx_call AND fx.time = o.cycle AND fx.band = o.band AND fx.segment = toString(o.segment)
+   AND fx.mode = toString(o.mode) AND fx.rx = {BASE}
+ALL LEFT JOIN (SELECT 1 AS matched, * FROM ({FREQ_ALL})) AS fa
+    ON fa.tx_call = o.tx_call AND fa.time = o.cycle AND fa.band = o.band AND fa.segment = toString(o.segment)
+   AND fa.mode = toString(o.mode)
 ORDER BY cycle, trial_key
 SETTINGS join_use_nulls = 0, join_algorithm = 'default', output_format_parquet_compression_method = 'zstd',
-         output_format_parquet_row_group_size = 1000000
+         output_format_parquet_row_group_size = 1000000,
+         -- a day is ~27 M rows: the sort and the groupings spill to disk rather than hold them in memory, and the
+         -- threads are capped, so one day stays well under the 9975's ClickHouse limit beside its other work
+         max_threads = 6, max_bytes_before_external_sort = 2000000000,
+         max_bytes_before_external_group_by = 2000000000, max_memory_usage = 12000000000
 """
 
 
@@ -218,7 +241,7 @@ def _file_checks(path):
         con.close()
 
 
-DROP = ("trial_key", "_fo", "_own", "_own_any")   # kept only for the checks: a hash of callsigns, the other receivers'
+DROP = ("trial_key", "_own", "_own_any")   # kept only for the checks: a hash of callsigns, the other receivers'
                                      # frequencies, and the receiver's own spots of the transmission
 
 
@@ -248,9 +271,18 @@ def extract_day(client, root, day, split, query):
     path = day_path(root, day)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".parquet.tmp")
-    with client.raw_stream(query, parameters=params, fmt="Parquet") as stream, open(tmp, "wb") as f:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            f.write(block)
+    for attempt in (1, 2):
+        try:
+            with client.raw_stream(query, parameters=params, fmt="Parquet") as stream, open(tmp, "wb") as f:
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    f.write(block)
+            break
+        except Exception as e:                       # one more try, after a pause, for a memory clash only
+            tmp.unlink(missing_ok=True)
+            if attempt == 2 or "memory limit exceeded" not in str(e).lower():
+                raise
+            import time
+            time.sleep(120)
     (rows, keys, bad_state, bad_snr, decoded, not_decoded, no_health, no_frequency,
      decoded_no_own, missed_with_own, own_over_any) = _file_checks(tmp)
     problems = []
@@ -292,6 +324,9 @@ def extract(client, root, days, split, core_dir, spec_version, extra=None):
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
         raise ValueError(f"{root} is not empty: an extract is written once, into a new directory")
+    # the client must never resend a slow request while the first still runs: two copies of a day's query at once
+    # is what exceeded the server's memory (clickhouse-connect retries reads twice by default)
+    client.query_retries = 0
     opp, health, prov = load_queries(core_dir)
     query = build_query(opp, health)
     files, per_day = {}, {}
