@@ -33,6 +33,7 @@ from pathlib import Path
 from ionis_eval import grouping, splits
 
 from . import manifest, tier_a
+from .registry_effect import reads_only_keys
 
 WORK = "e2_work"
 # every table the trial, health and evidence queries read through wd_db, ev_db, silver_db and link_db (checked
@@ -115,13 +116,18 @@ def _statements(sql):
     return out
 
 
-def prepare_work(client, work=WORK):
-    """The working database and its tables, each the same shape as its source (empty clones)."""
+def prepare_work(client, unplaced=(), work=WORK):
+    """The working database and its tables, each the same shape as its source (empty clones), and the receivers the
+    registry check found no place for."""
     client.command(f"CREATE DATABASE IF NOT EXISTS {work}")
     for t in COPIED:
         client.command(f"CREATE TABLE IF NOT EXISTS {work}.{t} AS {SOURCE[t]}.{t}")
     client.command(f"CREATE TABLE IF NOT EXISTS {work}.sealed_calls (call String) ENGINE = Memory")
     client.command(f"CREATE TABLE IF NOT EXISTS {work}.sealed_blocks (code UInt16) ENGINE = Memory")
+    client.command(f"CREATE TABLE IF NOT EXISTS {work}.unplaced_devices (device UInt32) ENGINE = Memory")
+    client.command(f"TRUNCATE TABLE {work}.unplaced_devices")
+    if unplaced:
+        client.insert(f"{work}.unplaced_devices", [[d] for d in sorted(unplaced)], column_names=["device"])
 
 
 def load_day(client, sealed, day, split, evidence_sql, work=WORK):
@@ -194,8 +200,9 @@ def check_inputs(client, work=WORK):
     return client.query(q).result_rows[0]
 
 
-def check_trials(path, sealed, site_group, device_site):
-    """Trials in the written file with a sealed transmitter, a sealed receiver or on a sealed path (must be none)."""
+def check_trials(path, sealed, site_group, device_site, unplaced=frozenset()):
+    """Trials in the written file with a sealed transmitter, a sealed receiver, on a sealed path, or at a receiver the
+    registry check found no place for (must be none)."""
     import duckdb
     con = duckdb.connect()
     try:
@@ -203,7 +210,7 @@ def check_trials(path, sealed, site_group, device_site):
                            [str(path)]).fetchall()
     finally:
         con.close()
-    tx = rx = path_n = 0
+    tx = rx = path_n = no_place = 0
     for tx_code, rx_device, tg, rg, n in rows:
         if tx_code is not None and site_group.get(int(tx_code)) in sealed.groups:
             tx += n
@@ -212,11 +219,16 @@ def check_trials(path, sealed, site_group, device_site):
             rx += n
         if tg and rg and block_code(*splits.path_block(tg, rg)) in sealed.blocks:
             path_n += n
-    return tx, rx, path_n
+        if rx_device is not None and int(rx_device) in unplaced:
+            no_place += n
+    return tx, rx, path_n, no_place
 
 
-def extract(client, root, days, split, core_dir, spec_version, sealed, site_group, device_site, work=WORK):
-    """Training/development Tier A for `days` inside `split`, sealed rows removed upstream; return the checksum."""
+def extract(client, root, days, split, core_dir, spec_version, sealed, site_group, device_site, effect, work=WORK):
+    """Training/development Tier A for `days` inside `split`, sealed rows removed upstream; return the checksum.
+
+    `effect` is this materialisation's registry check (registry_effect.RegistryEffect): required, so no training
+    extract is built on a registry whose dependence on the excluded data wasn't measured."""
     days = sorted(set(days))
     if not days or days[0] < split[0] or days[-1] > split[1]:
         raise ValueError("days must be given and lie inside the split")
@@ -226,6 +238,7 @@ def extract(client, root, days, split, core_dir, spec_version, sealed, site_grou
         # a training or development split must end before the sealed period, or a window (receiver health's ±24 h)
         # at its last day could read sealed-period rows
         raise ValueError(f"the split ends {split[1]}, inside the sealed period (from {sealed_from})")
+    effect.check(client, sealed, split)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
@@ -234,16 +247,19 @@ def extract(client, root, days, split, core_dir, spec_version, sealed, site_grou
     opp, health, prov = tier_a.load_queries(core_dir)
     evidence_sql = (Path(core_dir) / EVIDENCE).read_text()
     prov["queries"][EVIDENCE] = hashlib.sha256(evidence_sql.encode()).hexdigest()
+    reads_only_keys(opp, health, evidence_sql)
     # candidate pairs (contract): a transmitter heard on allowed paths still pairs with every listening receiver, so
     # a pair on a sealed path is dropped here, before it is a trial; a pair whose square is unknown can't be shown
     # to be off a sealed path, so it is dropped too (it is unknown for scoring anyway)
     # and a pair with an end no station can be named for (no transmitter code, no receiver device) can't be shown to
-    # be unsealed by the output check, so it is dropped as well
+    # be unsealed by the output check, so it is dropped as well; a receiver the registry only knows from excluded data
+    # would have no device either, had the registry been built without it (registry_effect.py)
     pairs = (f"o.tx_code IS NOT NULL AND o.rx_device IS NOT NULL AND o.tx_grid IS NOT NULL AND o.rx_grid IS NOT NULL AND "
-             f"{BLOCK_SQL('assumeNotNull(o.tx_grid)', 'assumeNotNull(o.rx_grid)')} NOT IN {work}.sealed_blocks")
+             f"{BLOCK_SQL('assumeNotNull(o.tx_grid)', 'assumeNotNull(o.rx_grid)')} NOT IN {work}.sealed_blocks "
+             f"AND assumeNotNull(o.rx_device) NOT IN {work}.unplaced_devices")
     query = tier_a.build_query(opp, health, where=pairs)
     databases = dict(tier_a.DATABASES, wd_db=work, ev_db=work, silver_db=work, link_db=work)
-    prepare_work(client, work)
+    prepare_work(client, effect.unplaced, work)
     files, per_day = {}, {}
     for day in days:
         removed = load_day(client, sealed, day, split, evidence_sql, work)
@@ -252,10 +268,10 @@ def extract(client, root, days, split, core_dir, spec_version, sealed, site_grou
             raise RuntimeError(f"{day}: sealed rows left in the working copies "
                                f"(wd, noise, silver, evidence, wd rejects): {left}")
         path, rows, counts = tier_a.extract_day(client, root, day, split, query, databases)
-        forbidden = check_trials(path, sealed, site_group, device_site)
+        forbidden = check_trials(path, sealed, site_group, device_site, effect.unplaced)
         if any(forbidden):
             path.unlink()
-            raise RuntimeError(f"{day}: trials with a sealed transmitter, receiver or path: {forbidden}")
+            raise RuntimeError(f"{day}: trials with a sealed transmitter, receiver or path, or an unplaced receiver: {forbidden}")
         files[path] = rows
         per_day[str(day)] = dict(counts, **removed)
     totals = {k: sum(c[k] for c in per_day.values()) for k in ("decoded", "not_decoded", "unknown",
@@ -264,6 +280,7 @@ def extract(client, root, days, split, core_dir, spec_version, sealed, site_grou
             "per_day": per_day, "sealed_exclusions": {"spec_sha256": sealed.checksum, "seed": sealed.seed,
                                                        "stations": len(sealed.groups), "path_blocks": len(sealed.blocks),
                                                        "applied": "upstream: rows removed before evidence and trials"},
+            "registry_check": effect.manifest(),
             **prov}
     return manifest.write(root, part="tier_a", spec_version=spec_version, silver={},
                           query_sha256=hashlib.sha256(query.encode()).hexdigest(), files=files, extra=info)
