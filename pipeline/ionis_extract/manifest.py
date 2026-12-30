@@ -89,10 +89,19 @@ def write(root, *, part, spec_version, silver, query_sha256, files, extra=None):
         m.update(extra)
     body = canonical(m)
     digest = hashlib.sha256(body).hexdigest()
+    # manifest.json appears last, and whole: an extract that has one is frozen, and one cut short here has none
     tmp = root / (MANIFEST + ".tmp")
-    tmp.write_bytes(body + b"\n")
+    for path, data in ((tmp, body + b"\n"), (root / CHECKSUM, (digest + "\n").encode())):
+        with open(path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
     os.replace(tmp, root / MANIFEST)
-    (root / CHECKSUM).write_text(digest + "\n")
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     return digest
 
 
