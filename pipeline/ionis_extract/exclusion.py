@@ -16,7 +16,8 @@ with its group; an identity no registry site has is its own group, assigned by t
 (SPLITS.md §3, "new groups first seen after the freeze"). Deciding by identity, not by registry site, also covers a
 row whose site lookup fails: its callsign still carries its identity.
 
-The working database (`e2_work` by default) holds one day at a time and nothing else; it is never a silver table.
+The working database (`e2_work_` and a new suffix at every start) holds one day at a time and nothing else; it is never
+a silver table. It is dropped when the last day is done, or by the next start if a run ends early.
 
 **Known second-order effects, left as they are** (Codex review, 2026-12-30; none can carry a sealed station's outcome
 into a training trial, only move a little allowed evidence): silver's `receiver_multi_field` and
@@ -32,7 +33,7 @@ from pathlib import Path
 
 from ionis_eval import grouping, splits
 
-from . import manifest, tier_a
+from . import guard, manifest, resume, tier_a
 from .registry_effect import reads_only_keys
 
 WORK = "e2_work"
@@ -42,6 +43,10 @@ COPIED = ("wsprdaemon_silver", "wsprdaemon_silver_rejects", "wsprdaemon_noise_si
           "transmission_evidence")
 SOURCE = dict.fromkeys(COPIED, "wspr")
 EVIDENCE = "scripts/silver/wspr.transmission_evidence/build.sql"
+# the production tables a day is copied from and the column its UTC day is taken by; spots and noise are read a day each
+# side. A reject's cycle is its own 2-minute interval's start (silver's build), so its day is its time's
+BY_DAY = {"wspr.wsprdaemon_silver": ("time", 1), "wspr.wsprdaemon_noise_silver": ("time", 1), "wspr.silver": ("timestamp", 0),
+          "wspr.wsprdaemon_link": ("time", 0), "wspr.wsprdaemon_silver_rejects": ("time", 0)}
 
 
 def block_code(a, b):
@@ -80,6 +85,10 @@ class Sealed:
             for i in grouping.identities(call):
                 self.identity_group.setdefault(i, g)
         self._cache = {}
+
+    def fingerprint(self):
+        """One hash of everything `call` and `blocks` decide by: the specification and the names' groups."""
+        return hashlib.sha256(manifest.canonical([self.checksum, self.seed, sorted(self.identity_group.items())])).hexdigest()
 
     def call(self, call):
         """Whether a reported callsign belongs to a sealed station."""
@@ -164,7 +173,7 @@ def load_day(client, sealed, day, split, evidence_sql, work=WORK):
     client.command(f"INSERT INTO {work}.wsprdaemon_silver SELECT * FROM wspr.wsprdaemon_silver "
                    f"WHERE toDate(time) BETWEEN {{lo:Date}} AND {{hi:Date}} AND {keep_wd}", parameters=p)
     client.command(f"INSERT INTO {work}.wsprdaemon_silver_rejects SELECT * FROM wspr.wsprdaemon_silver_rejects "
-                   f"WHERE toDate(cycle) = {{d:Date}} AND toString(tx_call) NOT IN {work}.sealed_calls "
+                   f"WHERE toDate(time) = {{d:Date}} AND toDate(cycle) = {{d:Date}} AND toString(tx_call) NOT IN {work}.sealed_calls "
                    f"AND toString(rx_sign) NOT IN {work}.sealed_calls", parameters=p)
     client.command(f"INSERT INTO {work}.wsprdaemon_noise_silver SELECT * FROM wspr.wsprdaemon_noise_silver "
                    f"WHERE toDate(time) BETWEEN {{lo:Date}} AND {{hi:Date}} "
@@ -224,8 +233,27 @@ def check_trials(path, sealed, site_group, device_site, unplaced=frozenset()):
     return tx, rx, path_n, no_place
 
 
+def inputs(client, days, split):
+    """What every table the extract reads holds now: per day for the spots, noise, links and rejects; whole for the
+    station registry and the gap-register builds these days use; and the server's version and geometry functions."""
+    out = {t: resume.day_content(client, t, column, resume.span(days, split, side)) for t, (column, side) in BY_DAY.items()}
+    first = {d.year: d for d in reversed(days)}
+    builds = {str(y): int(client.query(tier_a.GAP_BUILD, parameters={"day": d}).result_rows[0][0]) for y, d in sorted(first.items())}
+    out["gap_build_per_year"] = builds
+    out["data_mgmt.gap_register"] = {str(b): resume.content(client, "data_mgmt.gap_register", "build_id = {b:UInt32}", b=b)
+                                     for b in sorted(set(builds.values()))}
+    for t in ("station.site", "station.device"):
+        out[t] = resume.content(client, t)
+    out["server"] = resume.server(client)
+    return out
+
+
 def extract(client, root, days, split, core_dir, spec_version, sealed, site_group, device_site, effect, work=WORK):
     """Training/development Tier A for `days` inside `split`, sealed rows removed upstream; return the checksum.
+
+    Each finished day is saved: the same call again picks up after the last one, and is refused if anything it is
+    built from has changed (resume.py). `client` is a guard.Guard: its limits go with every query, its floors are checked
+    ahead of each day, and its run name stays the same across resumes, so a query of an earlier start is found first.
 
     `effect` is this materialisation's registry check (registry_effect.RegistryEffect): required, so no training
     extract is built on a registry whose dependence on the excluded data wasn't measured."""
@@ -238,12 +266,9 @@ def extract(client, root, days, split, core_dir, spec_version, sealed, site_grou
         # a training or development split must end before the sealed period, or a window (receiver health's ±24 h)
         # at its last day could read sealed-period rows
         raise ValueError(f"the split ends {split[1]}, inside the sealed period (from {sealed_from})")
+    guard.required(client)
     effect.check(client, sealed, split)
     root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    if any(root.iterdir()):
-        raise ValueError(f"{root} is not empty: an extract is written once, into a new directory")
-    client.query_retries = 0
     opp, health, prov = tier_a.load_queries(core_dir)
     evidence_sql = (Path(core_dir) / EVIDENCE).read_text()
     prov["queries"][EVIDENCE] = hashlib.sha256(evidence_sql.encode()).hexdigest()
@@ -254,33 +279,62 @@ def extract(client, root, days, split, core_dir, spec_version, sealed, site_grou
     # and a pair with an end no station can be named for (no transmitter code, no receiver device) can't be shown to
     # be unsealed by the output check, so it is dropped as well; a receiver the registry only knows from excluded data
     # would have no device either, had the registry been built without it (registry_effect.py)
-    pairs = (f"o.tx_code IS NOT NULL AND o.rx_device IS NOT NULL AND o.tx_grid IS NOT NULL AND o.rx_grid IS NOT NULL AND "
-             f"{BLOCK_SQL('assumeNotNull(o.tx_grid)', 'assumeNotNull(o.rx_grid)')} NOT IN {work}.sealed_blocks "
-             f"AND assumeNotNull(o.rx_device) NOT IN {work}.unplaced_devices")
-    query = tier_a.build_query(opp, health, where=pairs)
-    databases = dict(tier_a.DATABASES, wd_db=work, ev_db=work, silver_db=work, link_db=work)
-    prepare_work(client, effect.unplaced, work)
-    files, per_day = {}, {}
-    for day in days:
-        removed = load_day(client, sealed, day, split, evidence_sql, work)
-        left = check_inputs(client, work)
-        if any(left):
-            raise RuntimeError(f"{day}: sealed rows left in the working copies "
-                               f"(wd, noise, silver, evidence, wd rejects): {left}")
-        path, rows, counts = tier_a.extract_day(client, root, day, split, query, databases)
-        forbidden = check_trials(path, sealed, site_group, device_site, effect.unplaced)
-        if any(forbidden):
-            path.unlink()
-            raise RuntimeError(f"{day}: trials with a sealed transmitter, receiver or path, or an unplaced receiver: {forbidden}")
-        files[path] = rows
-        per_day[str(day)] = dict(counts, **removed)
-    totals = {k: sum(c[k] for c in per_day.values()) for k in ("decoded", "not_decoded", "unknown",
-                                                                "no_health_row", "frequency_missing")}
-    info = {"days": [str(d) for d in days], "split": [str(split[0]), str(split[1])], "trials": totals,
-            "per_day": per_day, "sealed_exclusions": {"spec_sha256": sealed.checksum, "seed": sealed.seed,
-                                                       "stations": len(sealed.groups), "path_blocks": len(sealed.blocks),
-                                                       "applied": "upstream: rows removed before evidence and trials"},
-            "registry_check": effect.manifest(),
-            **prov}
-    return manifest.write(root, part="tier_a", spec_version=spec_version, silver={},
-                          query_sha256=hashlib.sha256(query.encode()).hexdigest(), files=files, extra=info)
+    def trial_query(db):
+        pairs = (f"o.tx_code IS NOT NULL AND o.rx_device IS NOT NULL AND o.tx_grid IS NOT NULL AND o.rx_grid IS NOT NULL AND "
+                 f"{BLOCK_SQL('assumeNotNull(o.tx_grid)', 'assumeNotNull(o.rx_grid)')} NOT IN {db}.sealed_blocks "
+                 f"AND assumeNotNull(o.rx_device) NOT IN {db}.unplaced_devices")
+        return tier_a.build_query(opp, health, where=pairs)
+
+    # each start works in a database of its own name (resume.Journal.scratch); the hash recorded is of the query as
+    # written for `work`, which is the same at every start
+    query_sha256 = hashlib.sha256(trial_query(work).encode()).hexdigest()
+    lookup = hashlib.sha256(manifest.canonical([sorted(site_group.items()), sorted(device_site.items())])).hexdigest()
+    with resume.Journal(root) as journal:
+        held = inputs(client, days, split)
+        done = journal.begin({
+            "part": "tier_a", "run": client.run, "spec_version": spec_version, "days": [str(d) for d in days], "split": [str(d) for d in split],
+            "query_sha256": query_sha256, "code_sha256": resume.code_sha256(), **prov,
+            "sealed_sha256": sealed.fingerprint(), "registry_check": effect.manifest(),
+            "unplaced_sha256": hashlib.sha256(manifest.canonical(sorted(effect.unplaced))).hexdigest(),
+            "station_lookup_sha256": lookup, "inputs": held}, [tier_a.day_path(root, d) for d in days])
+        db, earlier = journal.scratch(work)
+        for old in earlier:                                 # what an earlier start left; this extract's own names
+            client.command(f"DROP DATABASE IF EXISTS {old}")
+        if len(done) < len(days):
+            prepare_work(client, effect.unplaced, db)
+        query = trial_query(db)
+        databases = dict(tier_a.DATABASES, wd_db=db, ev_db=db, silver_db=db, link_db=db)
+        for day in days:
+            if str(day) in done:
+                continue
+            client.before(day, root)
+            removed = load_day(client, sealed, day, split, evidence_sql, db)
+            left = check_inputs(client, db)
+            if any(left):
+                raise RuntimeError(f"{day}: sealed rows left in the working copies "
+                                   f"(wd, noise, silver, evidence, wd rejects): {left}")
+            path, rows, counts = tier_a.extract_day(client, root, day, split, query, databases)
+            forbidden = check_trials(path, sealed, site_group, device_site, effect.unplaced)
+            if any(forbidden):
+                path.unlink()
+                raise RuntimeError(f"{day}: trials with a sealed transmitter, receiver or path, or an unplaced receiver: {forbidden}")
+            changed = resume.moved(held, inputs(client, [day], split))
+            if changed:
+                path.unlink()
+                raise RuntimeError(f"{day}: the inputs changed while it was built, so it is not kept: {', '.join(changed[:8])}")
+            journal.record(str(day), path, rows, dict(counts, **removed))
+        client.command(f"DROP DATABASE IF EXISTS {db}")
+        changed = resume.moved(held, inputs(client, days, split))
+        if changed:
+            raise RuntimeError(f"the inputs changed during the build, so it is not frozen: {', '.join(changed[:8])}")
+        per_day = {str(d): journal.units[str(d)]["counts"] for d in days}
+        totals = {k: sum(c[k] for c in per_day.values()) for k in ("decoded", "not_decoded", "unknown",
+                                                                    "no_health_row", "frequency_missing")}
+        info = {"days": [str(d) for d in days], "split": [str(split[0]), str(split[1])], "trials": totals,
+                "per_day": per_day, "sealed_exclusions": {"spec_sha256": sealed.checksum, "seed": sealed.seed,
+                                                           "stations": len(sealed.groups), "path_blocks": len(sealed.blocks),
+                                                           "applied": "upstream: rows removed before evidence and trials"},
+                "registry_check": effect.manifest(), "inputs": held,
+                **prov}
+        return manifest.write(root, part="tier_a", spec_version=spec_version, silver={},
+                              query_sha256=query_sha256, files=journal.files(), extra=info)

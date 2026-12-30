@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ionis_extract import guard  # noqa: E402
 from ionis_extract import exclusion as X  # noqa: E402
 from ionis_extract import registry_effect as E  # noqa: E402
 
@@ -39,7 +40,7 @@ def refused(name, fn, needle):
         failures.append(name)
 
 
-class Client:
+class Client(guard.Guard):                      # stands in for the run's client; nothing here reaches a server
     def __init__(self, version=2):
         self.version = version
 

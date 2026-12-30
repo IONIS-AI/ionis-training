@@ -24,7 +24,7 @@ the extract to join, without copying them onto every trial.
 import hashlib
 from pathlib import Path
 
-from . import manifest
+from . import guard, manifest, resume
 
 QUERY = f"""
 WITH
@@ -114,10 +114,11 @@ COLUMNS = {
 
 # The snapshot: per series and source, the rows and a hash of every value read for the range (the 3 hours before
 # it included, for the blocks), so any change to a value between the first read and the last is seen; the wind and
-# X-ray minutes carry no version stamp, so counts and dates alone could miss a correction
+# X-ray minutes carry no version stamp, so counts and dates alone could miss a correction. The hash takes the row as
+# one tuple: given separate arguments it is NULL for a row whose value is NULL, and the sum would skip that row
 SNAPSHOT = """
 SELECT series, source, count() AS rows,
-       sum(cityHash64(observed_at, interval_s, value, burst, withdrawn, copy_order)) AS content
+       sum(cityHash64(tuple(observed_at, interval_s, value, burst, withdrawn, copy_order))) AS content
 FROM solar.silver
 WHERE is_latest AND observed_at >= toDateTime({day_from:Date}, 'UTC') - INTERVAL 3 HOUR
   AND observed_at < toDateTime({day_to:Date}, 'UTC') + INTERVAL 1 DAY
@@ -151,42 +152,57 @@ def _file_checks(path, first, last):
 
 
 def extract(client, root, day_from, day_to, spec_version, extra=None):
-    """Freeze one row per 2-minute cycle from day_from to day_to (UTC, inclusive) into an empty `root`."""
+    """Freeze one row per 2-minute cycle from day_from to day_to (UTC, inclusive) into `root`.
+
+    Each finished month is saved: the same call again picks up after the last one, and is refused if solar.silver or
+    anything else it is built from has changed (resume.py). `client` is a guard.Guard, as for Tier A."""
     if day_from > day_to:
         raise ValueError("day_from is after day_to")
+    guard.required(client)
     root = Path(root)
-    root.mkdir(parents=True, exist_ok=True)
-    if any(root.iterdir()):
-        raise ValueError(f"{root} is not empty: an extract is written once, into a new directory")
+
     def snap():
         return [{"series": r[0], "source": r[1], "rows": int(r[2]), "content": str(r[3])}
                 for r in client.query(SNAPSHOT, parameters={"day_from": day_from, "day_to": day_to}).result_rows]
-    snapshot = snap()
-    files = {}
-    for first, last in _months(day_from, day_to):
-        path = month_path(root, first)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".parquet.tmp")
-        with client.raw_stream(QUERY, parameters={"day_from": first, "day_to": last}, fmt="Parquet") as stream, \
-                open(tmp, "wb") as f:
-            for block in iter(lambda: stream.read(1 << 20), b""):
-                f.write(block)
-        rows, distinct, lo, hi = _file_checks(tmp, first, last)
-        want = ((last - first).days + 1) * 720
-        if rows != want or distinct != rows:
-            tmp.unlink()
-            raise RuntimeError(f"{first:%Y-%m}: {rows} rows ({distinct} distinct cycles), want one per cycle: {want}")
-        tmp.rename(path)
-        files[path] = rows
-    # every month must come from one snapshot: solar.silver unchanged from the first read to the last
-    if snap() != snapshot:
-        raise RuntimeError("solar.silver changed during the extract (a rebuild or a load): extract again")
-    info = {"range": [str(day_from), str(day_to)], "policy": POLICY,
-            "columns": {c: {"series": s, "source": src, "rule": rule} for c, (s, src, rule) in COLUMNS.items()},
-            "snapshot": snapshot, "join": "Tier A and Tier B rows join on cycle (UTC, 2-minute), exactly"}
-    clash = set(extra or {}) & set(info)
-    if clash:
-        raise ValueError(f"extra fields may not replace {sorted(clash)}")
-    info.update(extra or {})
-    return manifest.write(root, part="solar", spec_version=spec_version, silver={"solar.silver": sum(s["rows"] for s in snapshot)},
-                          query_sha256=QUERY_SHA256, files=files, extra=info)
+    with resume.Journal(root) as journal:
+        snapshot, server = snap(), resume.server(client)
+        done = journal.begin({"part": "solar", "run": client.run, "spec_version": spec_version, "range": [str(day_from), str(day_to)],
+                              "query_sha256": QUERY_SHA256, "code_sha256": resume.code_sha256(), "extra": extra or {},
+                              "server": server,
+                              "inputs": {f"{x['series']} ({x['source']})": [x["rows"], x["content"]] for x in snapshot}},
+                             [month_path(root, first) for first, _ in _months(day_from, day_to)])
+        for first, last in _months(day_from, day_to):
+            month = f"{first:%Y-%m}"
+            if month in done:
+                continue
+            client.before(month, root)
+            path = month_path(root, first)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".parquet.tmp")
+            with client.raw_stream(QUERY, parameters={"day_from": first, "day_to": last}, fmt="Parquet") as stream, \
+                    open(tmp, "wb") as f:
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    f.write(block)
+            rows, distinct, lo, hi = _file_checks(tmp, first, last)
+            want = ((last - first).days + 1) * 720
+            if rows != want or distinct != rows:
+                tmp.unlink()
+                raise RuntimeError(f"{month}: {rows} rows ({distinct} distinct cycles), want one per cycle: {want}")
+            # every month must come from one snapshot: solar.silver unchanged from the first read to this one
+            if snap() != snapshot or resume.server(client) != server:
+                tmp.unlink()
+                raise RuntimeError(f"{month}: solar.silver changed while it was built (a rebuild or a load), so it is not kept")
+            tmp.rename(path)
+            journal.record(month, path, rows, {})
+        if snap() != snapshot or resume.server(client) != server:
+            raise RuntimeError("solar.silver changed during the extract (a rebuild or a load), so it is not frozen")
+        files = journal.files()
+        info = {"range": [str(day_from), str(day_to)], "policy": POLICY,
+                "columns": {c: {"series": s, "source": src, "rule": rule} for c, (s, src, rule) in COLUMNS.items()},
+                "snapshot": snapshot, "join": "Tier A and Tier B rows join on cycle (UTC, 2-minute), exactly"}
+        clash = set(extra or {}) & set(info)
+        if clash:
+            raise ValueError(f"extra fields may not replace {sorted(clash)}")
+        info.update(extra or {})
+        return manifest.write(root, part="solar", spec_version=spec_version, silver={"solar.silver": sum(s["rows"] for s in snapshot)},
+                              query_sha256=QUERY_SHA256, files=files, extra=info)
