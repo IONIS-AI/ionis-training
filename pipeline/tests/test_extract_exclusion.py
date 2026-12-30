@@ -52,7 +52,7 @@ else:
 
 try:
     X.extract(None, "/nonexistent-unused", [dt.date(2026, 5, 31)], (dt.date(2026, 1, 1), dt.date(2026, 6, 1)),
-              "core", "s", None, {}, {})
+              "core", "s", None, {}, {}, None)
     print("FAIL  a split reaching the sealed period: not refused")
     failures.append("split")
 except ValueError as e:

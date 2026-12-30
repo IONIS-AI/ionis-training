@@ -28,6 +28,8 @@ another machine than the database's: the comparison holds the whole registry in 
 import collections
 import datetime as dt
 import hashlib
+import json
+import os
 import re
 from pathlib import Path
 
@@ -271,3 +273,16 @@ def compare(masked, published, seed):
             "devices_only_masked": md - pd,
             "devices_only_published": {d for d in pd - md if (d[3], d[2]) in keys},
             "devices_without_site": {d for d in pd if (d[3], d[2]) not in keys}}
+
+
+def write_result(path, diff, *, published_version, spec_sha256, first, last):
+    """`compare`'s result as registry_effect.py reads it, with what it is a result of: the published registry's
+    version, the sealed set and the evidence days. Private (0600, never replacing a file): it names sealed
+    receivers. Returns the file's checksum."""
+    out = {k: sorted(map(list, v)) if isinstance(v, (set, frozenset)) else v for k, v in diff.items()}
+    out["status_changed"] = {f"{a} -> {b}": n for (a, b), n in sorted(diff["status_changed"].items())}
+    out.update(published_version=published_version, spec_sha256=spec_sha256, days=[str(first), str(last)])
+    data = json.dumps(out, sort_keys=True).encode()
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(data)
+    return hashlib.sha256(data).hexdigest()
