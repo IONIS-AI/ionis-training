@@ -57,7 +57,7 @@ def main(source, target):
                 body += _panel(PAD_L + i * (W + GAP_X), y, f"{band} m, {month}: {p[0]}", *p[1:])
             body += _legend(PAD_L, y + H + 52, utc) + _legend(PAD_L + W + GAP_X, y + H + 52, solar)
             row += 1
-    width, height = PAD_L + 3 * W + 2 * GAP_X + 20, PAD_T + row * (H + GAP_Y)
+    width, height = PAD_L + 3 * W + 2 * GAP_X + 110, PAD_T + row * (H + GAP_Y)
     open(target, "w").write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">'
                             '<style>text{font-family:Helvetica,Arial,sans-serif;fill:#222}.t{font-size:13px;font-weight:600}.a{font-size:11px;fill:#555}.h{font-size:17px;font-weight:600}</style>'
                             f'<rect width="{width}" height="{height}" fill="#fff"/><text x="{PAD_L}" y="30" class="h">Share of candidate pairs heard, WSPR at 23 dBm (midday shaded)</text>'
