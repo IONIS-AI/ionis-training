@@ -604,16 +604,20 @@ def distributions(noise, ka9q):
         r = n[n["band"] == b]
         spread, longest, common, gap, stuck, edge = [], {"rms": [], "c2": []}, {"rms": [], "c2": []}, [], [], np.flatnonzero(np.diff(r["device"].astype("i8") * 100_000 + r["time"] // 86400)) + 1
         middle = {int(d): float(np.nanmedian(g)) for d in np.unique(r["device"]) if np.isfinite(g := (r["rms"] - r["c2"])[r["device"] == d]).any()}
-        for part in np.split(r, edge) if len(r) else []:
+        # a run is followed across midnight, never into another receiver; a day then has the whole length of any run it holds part of
+        own = np.flatnonzero(np.diff(r["device"].astype("i8"))) + 1
+        length = {c: np.concatenate([runs(v) for v in np.split(r[c], own)]) for c in longest}
+        for at in np.split(np.arange(len(r)), edge) if len(r) else []:
+            part = r[at]
             if len(part) < 360:
                 continue
             v = part["rms"][np.isfinite(part["rms"])]
             spread.append(np.subtract(*np.quantile(v, (0.95, 0.05))) if len(v) else np.nan)
             for c in longest:
-                longest[c].append(int(runs(part[c]).max()))
+                longest[c].append(int(length[c][at].max()))
                 v = part[c][np.isfinite(part[c])]
                 common[c].append(np.unique(v, return_counts=True)[1].max() / len(v) if len(v) else np.nan)
-            stuck.append(repeated(part["rms"], 30) | repeated(part["c2"], 30))
+            stuck.append((length["rms"][at] >= 30) | (length["c2"][at] >= 30))
             gap.append(np.abs(part["rms"] - part["c2"] - middle.get(int(part["device"][0]), np.nan)))
         rx = np.isin(r["device"], list(ka9q))
         o = lambda m: {"cycles": int(m.sum()), "missing": int((r["ov"][m] < 0).sum()), "above_0": int((r["ov"][m] > 0).sum())}

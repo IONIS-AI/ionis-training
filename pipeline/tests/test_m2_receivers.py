@@ -325,7 +325,15 @@ for m in (good, stuck):
 stuck["c2"] = -181.7
 stuck["ov"] = 0
 q = R.distributions(np.concatenate([good, stuck]), {2})["80 m"]
-check("a stuck c2 shows as a day-long run, one value and a wide gap", (q["longest_run_of_one_value"]["c2"][-1], q["share_of_the_commonest_value"]["c2"][-1], q["longest_run_of_one_value"]["rms"][-1] < 10), (720.0, 1.0, True))
+check("a stuck c2 shows as a month-long run, one value and a wide gap", (q["longest_run_of_one_value"]["c2"][-1], q["share_of_the_commonest_value"]["c2"][-1], q["longest_run_of_one_value"]["rms"][-1] < 10), (31 * 720.0, 1.0, True))
+over = month(1, bands=(103,)), month(2, bands=(103,))
+for m in over:
+    m["rms"], m["c2"] = (x + rng.normal(0, .3, len(m)) for x in (-140, -141))
+over[0]["c2"][705:735] = -181.7                                    # 23:30 to 00:28
+check("a run across midnight is one run", R.distributions(np.concatenate(over), set())["80 m"]["cycles_in_a_run_of_30_or_more_equal_values"], 30)
+over[0]["c2"][705:735] = -141 + rng.normal(0, .3, 30)
+over[0]["c2"][-15:] = over[1]["c2"][:15] = -181.7
+check("two receivers' runs aren't joined", R.distributions(np.concatenate(over), set())["80 m"]["cycles_in_a_run_of_30_or_more_equal_values"], 0)
 check("RX888 receivers are counted apart", (q["ka9q_receivers"], q["overload_ka9q"]["cycles"], q["overload_other_receivers"]["cycles"]), (1, 31 * 720, 31 * 720))
 
 # ---- all of it, against a scratch server and a small extract ----
