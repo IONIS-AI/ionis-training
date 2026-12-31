@@ -1,0 +1,158 @@
+"""The DC4 checks over the extract (ionis_m2/health.py), on made-up data only. Run: uv run python tests/test_m2_health.py"""
+import datetime as dt
+import hashlib
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import pandas
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ionis_extract import manifest  # noqa: E402
+from ionis_m2 import health as H, receivers as R  # noqa: E402
+
+bad = 0
+
+
+def check(name, got, want):
+    global bad
+    ok = got == want
+    bad += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  {name}: {got}" + ("" if ok else f" (want {want})"))
+
+
+def refused(name, f, why):
+    try:
+        f()
+        check(name, "went through", why)
+    except R.Refused as e:
+        check(name, why in str(e), True)
+
+
+P, F, U = H.PASS, H.FAIL, H.UNKNOWN
+rng = np.random.default_rng(3)
+
+# ---- repeated constant ----
+v = rng.normal(-140, 1, 100)
+v[10:40], v[50:79], v[90] = -150, -150, np.nan
+check("30 equal values fail, 29 don't, a missing one is unknown", [np.bincount(H.constant(v), minlength=3).tolist(), int(H.constant(v)[90])], [[69, 30, 1], 2])
+
+
+# ---- flat floor: whole days as (spread, median) ----
+def fl(*days, n=720, at=None):
+    s, m = (np.array(x, float) for x in zip(*days))
+    return H.floor(np.arange(len(days)) if at is None else np.array(at), s, m, np.full(len(days), n) if np.isscalar(n) else np.array(n)).tolist()
+
+
+ok, dead = (9, -140), (2.5, -170)
+check("a drop of 30 dB with 2.5 dB of spread fails, and the day before with it", fl(*[ok] * 10, (43, -141), dead, dead, dead), [P] * 10 + [F] * 4)
+check("a floor of 30 days never becomes normal, and the day after it is out", fl(*[ok] * 10, *[dead] * 30, (30, -141), ok, ok), [P] * 9 + [F] * 32 + [P, P])
+check("a steady noisy site passes once it can be judged", fl(*[(1, -120)] * 20), [U] * 7 + [P] * 13)
+check("a drop under 6 dB passes, one of 6 fails", (fl(*[ok] * 8, (1, -145.9))[-1], fl(*[ok] * 8, (1, -146))[-1]), (P, F))
+check("3 dB of spread can't fail, even with no history", (fl((3, -170)), fl(*[ok] * 8, (3, -170))[-1]), ([P], P))
+check("6 earlier days are too few to judge by", fl(*[ok] * 6, dead)[-1], U)
+check("a gap in the record: the day before isn't the day before", fl(*[ok] * 8, dead, at=[*range(8), 20]), [P] * 8 + [F])
+check("few readings: unknown when even, passed when not, never in the baseline", (fl(*[ok] * 8, (1, -170), (5, -170), n=[720] * 8 + [359] * 2)[-2:], fl(*[dead] * 9, dead, n=[359] * 9 + [720])[-1]), ([U, P], U))
+check("no reading at all is unknown", fl(ok, (np.nan, np.nan), n=[720, 0]), [P, U])
+t = np.arange(12 * 720) * 120
+x = rng.normal(-140, 3, len(t))
+x[10 * 720 + 360:] = rng.normal(-172, .6, len(t) - 10 * 720 - 360)
+check("from readings: dead from noon of the 11th day", H.floor(*H.daily(t, x)).tolist(), [P] * 10 + [F, F])
+
+# ---- steps that keep their spread ----
+s = lambda *m: H.steps(np.arange(len(m)), np.full(len(m), 9.), np.array(m, float), np.full(len(m), 720), np.zeros(len(m), int))
+check("a change of gain is one step, on its day", s(*[-140] * 10, *[-162] * 10), [(10, -22.0)])
+check("up counts too, 9 dB doesn't, and one odd day isn't a step", (s(*[-140] * 10, *[-128] * 10), s(*[-140] * 10, *[-131] * 10), s(*[-140] * 10, -170, *[-140] * 10)), ([(10, 12.0)], [], []))
+
+# ---- clock ----
+h = 3600
+T = np.array([0, 10 * h, 40 * h, 50 * h, 100 * h])
+off = np.array([.1, .2, 1.5, np.nan, .1])
+c = np.array([10 * h, 5 * h, 40 * h, 20 * h, 50 * h, 70 * h, 100 * h, 110 * h])
+got, far = H.clock(c, T, off)
+check("own value; between two good; own bad; the next is bad but 20 h off; after a bad one; nothing near after; own; nothing after", got.tolist(), [P, P, F, F, F, U, P, U])
+check("where the 24-hour rule was needed", far.tolist(), [False, True, False, True, True, True, False, True])
+check("the edges: 1 s passes, 24 h counts, a second more doesn't", (H.clock(np.array([0]), np.array([0]), np.array([-1.]))[0].tolist(), H.clock(np.array([H.DAY]), np.array([0, 2 * H.DAY]), np.array([0., 0]))[0].tolist(),
+      H.clock(np.array([H.DAY + 1]), np.array([0, 2 * H.DAY]), np.array([0., 0]))[0].tolist()), ([P], [P], [U]))
+check("a receiver with no value at all", H.clock(c, T, off * np.nan)[0].tolist(), [U] * 8)
+
+# ---- overload ----
+oct1 = (dt.date(2025, 10, 1) - dt.date(1970, 1, 1)).days
+o = lambda ov, rx, day=oct1, pos=(): H.overload(np.array([ov]), rx, np.array([day]), pos).tolist()[0]
+check("above 0; 0 elsewhere; 0 at an RX888; the same with a count within 7 days; before the fault; missing", (o(1, True), o(0, False), o(0, True), o(0, True, pos=[oct1 + 7]), o(0, True, oct1 - 300), o(-1, False)), (F, P, U, P, P, U))
+
+# ---- all of it, from daily files as the extract has them ----
+with tempfile.TemporaryDirectory() as d:
+    D = Path(d)
+    root = D / "e"
+    first, n = dt.date(2025, 10, 17), 30
+    rows = {}
+    for dev, kind in ((1, "good"), (2, "dead"), (3, "stuck count"), (4, "quiet"), (5, "never decodes 10 m"), (6, "unlisted")):
+        for b in (103, 109) if dev == 5 else (103,):
+            t = H.epoch(first) + 120 * np.arange(n * 720)
+            z = pandas.DataFrame({"e": t, "rx_device": dev, "band": b, "segment": "main", "rx_grid": "JO00", "mode": "WSPR-2", "state": "decoded", "rms_level": rng.normal(-140, 3, len(t)), "ov": 0, "decodes_24h": 9, "dt_recent_median": .1})
+            if dev == 1:
+                z.loc[z.index % 720 == 5, "ov"] = 4
+            if dev == 2:
+                z.loc[z.index >= 20 * 720, "rms_level"] = rng.normal(-170, .5, 10 * 720)
+            if dev == 4:
+                z.loc[(z.index % 720 >= 100) & (z.index % 720 < 200), ["dt_recent_median", "state"]] = [np.nan, "not_decoded"]
+            if b == 109:
+                z["state"] = "not_decoded"
+            rows[dev, b] = z
+    allr = pandas.concat(rows.values())
+    allr = pandas.concat([allr, allr.assign(state="not_decoded", decodes_24h=8)])              # two trials in each cycle
+    db = duckdb.connect()
+    db.execute("SET TimeZone = 'UTC'")
+    files = []
+    for i in range(n):
+        day = first + dt.timedelta(days=i)
+        f = root / "tier_a" / f"{day:%Y/%m}" / f"{day}.parquet"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        lo = H.epoch(day)
+        db.execute(f"COPY (SELECT * EXCLUDE (e), to_timestamp(e) AS cycle FROM allr WHERE e >= {lo} AND e < {lo + 86400}) TO '{f}' (FORMAT PARQUET)")
+        files.append({"path": str(f.relative_to(root)), "sha256": manifest.sha256_file(f)})
+    m = {"files": files}
+    (root / manifest.MANIFEST).write_text(json.dumps(m))
+    sha = hashlib.sha256(manifest.canonical(m)).hexdigest()
+    refused("another extract", lambda: H.collect(D / "o", root, "0" * 64), "not the extract")
+    H.collect(D / "o", root, sha, "2025-10")
+    check("one month on its own", [p.name for p in (D / "o").iterdir()], ["2025-10.parquet"])
+    H.collect(D / "o", root, sha)
+    check("one row a cycle, and November stops at the 15th", db.execute("SELECT count(*), max(time) FROM read_parquet(?)", [str(D / "o/*.parquet")]).fetchone(), (7 * n * 720, H.epoch(dt.date(2025, 11, 16)) - 120))
+    (D / "k").mkdir()
+    k = np.zeros(5, R.NOISE)
+    k["device"] = range(1, 6)
+    np.save(D / "k/noise.npy", k)
+    (D / "k/places.json").write_text(json.dumps({"ka9q": [3]}))
+    res = H.judge(D / "o", D / "k")
+    c, nov = res["by_band_segment_month"], json.loads((D / "o/passing.json").read_text())["103 main 202511"]
+    x = c["103 main 202511"]
+    full = 15 * 720
+    # the first and last cycle of a record have no decode on one side of them
+    check("each receiver's passing cycles in November", nov, {"1": [full - 15 - 1, full], "2": nov.get("2"), "4": [full - 1, full], "5": [full - 1, full]})
+    check("the dead one passes to the day before it died: 1 to 4 November", nov["2"], [4 * 720, full])
+    check("RX888 stuck at 0, and a receiver not known to be one or not, are unknown", (x["overload_unknown"], x["receivers"], x["receivers_passing"], x["receivers_passing_with_unknown_overload"]), (2 * full, 6, 4, 6))
+    check("without the overload rule the 15 cycles come back, and the two receivers", x["pass_without_overload_rule"] - x["pass"], 15 + 2 * (full - 1))
+    check("quiet hours aren't lost", (x["clock_fail"], x["clock_unknown"], x["clock_by_24_hour_rule"]), (0, 0, 15 * 100))
+    ten = c["109 main 202511"]
+    check("a band never decoded is unknown on schedule, and only that", (ten["schedule_unknown"], ten["schedule_alone"], ten["pass"]), (full, full, 0))
+    check("overload while stuck, by kind", {k: v["every_cycle_unknown"] for k, v in res["overload_while_the_count_was_stuck"].items()}, {"rx888": 1, "other": 0, "not_known": 1})
+    check("by solar hour adds up", {k: int(np.sum(v)) for k, v in res["overload_by_solar_hour_pass_fail_unknown"].items()}, {"103 not_known": n * 720, "103 other": 4 * n * 720, "103 rx888": n * 720, "109 other": n * 720})
+    check("overload by receiver", res["overload_by_receiver"]["1"]["overload_share"] if "1" in res["overload_by_receiver"] else res["overload_by_receiver"][1]["overload_share"], round(1 / 720, 4))
+    check("months that aren't there are named", (len(res["months_missing"]), res["months_missing"][-1]), (33, "2025-09"))
+    # one cycle whose trials disagree on the receiver's reading
+    f = root / files[0]["path"]
+    db.execute(f"COPY (SELECT * REPLACE (CASE WHEN state = 'decoded' AND epoch(cycle) = {H.epoch(first)} THEN -99 ELSE rms_level END AS rms_level) FROM read_parquet('{f}')) TO '{f}.new' (FORMAT PARQUET)")
+    Path(f"{f}.new").replace(f)
+    refused("a changed file", lambda: H.collect(D / "p", root, sha), "not the file the manifest records")
+    m["files"][0]["sha256"] = manifest.sha256_file(f)
+    (root / manifest.MANIFEST).write_text(json.dumps(m))
+    refused("a cycle with two readings stops it, and leaves no month behind", lambda: H.collect(D / "p", root, hashlib.sha256(manifest.canonical(m)).hexdigest()), "more than one value")
+    check("no month file", list((D / "p").glob("*.parquet")), [])
+
+print("all pass" if not bad else f"{bad} failures")
+sys.exit(bool(bad))
