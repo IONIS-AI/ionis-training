@@ -39,6 +39,14 @@ def refused(name, fn, needle):
         check(name, needle in str(e), True)
 
 
+def refused_exit(name, argv, needle):
+    try:
+        R.main(argv)
+        check(name, "accepted", "refused")
+    except SystemExit as e:
+        check(name, needle in str(e), True)
+
+
 DAY = 86400
 T0 = int(dt.datetime(2025, 10, 1, tzinfo=dt.timezone.utc).timestamp())
 T1 = T0 + 31 * DAY
@@ -56,7 +64,7 @@ check("the period's first and last day, and the days outside it", [f(0, True, d)
 
 # ---- the decode schedule ----
 S = (T0, T1)
-g = lambda t, dec, split=S: R.scheduled([t], dec, split).tolist()[0]
+g = lambda t, dec, split=S, active=1: R.scheduled([t], dec, [active], split).tolist()[0]
 t = T0 + 10 * DAY
 check("a decode before and one after, 14 days apart", g(t, [t - 7 * DAY, t + 7 * DAY]), True)
 check("two minutes more than 14 days", g(t, [t - 7 * DAY, t + 7 * DAY + 120]), False)
@@ -65,6 +73,7 @@ check("a decode in the cycle itself admits nothing", (g(t, [t]), g(t, [t - DAY, 
 check("nor does it change the answer", all(g(t, x) == g(t, x + [t]) for x in ([t - DAY], [t - DAY, t + DAY], [t - 9 * DAY, t + 9 * DAY])), True)
 check("a closed day between two open ones is kept", g(t, [t - DAY, t + DAY]), True)
 check("a decode past the split's end isn't used", (g(T1 - 120, [T1 - DAY, T1]), g(T1 - 120, [T1 - DAY, T1], (T0, T1 + DAY))), (False, True))
+check("nothing heard on any band for a day, or not known", [g(t, [t - DAY, t + DAY], active=a) for a in (0, float("nan"), 3)], [False, False, True])
 check("nor one before its start", g(T0, [T0 - 120, T0 + 120]), False)
 
 # ---- a repeated constant ----
@@ -76,6 +85,8 @@ check("a normal night isn't", R.repeated(v, 30).any(), False)
 gap = np.full(40, -181.7)
 gap[20] = np.nan
 check("missing values break a run", (R.repeated(gap, 21).any(), R.repeated(gap, 20).sum()), (False, 20))
+check("the divergence check catches a stuck measure, and two", [int(R.diverged(x, y, z, 6, 30).sum()) for x, y, z in ((v, v - 1, 1), (v, np.full(500, -181.7), 40), (np.full(500, -140.0), np.full(500, -181.7), 41.7), (v, v - 1, 9))], [0, 500, 500, 500])
+check("so does the flat floor", [R.flat_floor(x, 1, 30) for x in (v, bad, np.full(500, -140.0), np.full(9, np.nan))], [False, True, True, False])
 check("nothing in, nothing out", len(R.repeated([], 5)), 0)
 
 # ---- the grid ----
@@ -137,7 +148,7 @@ k, n = R.keep(r, device, {1, 2, 4}, T0, T1)
 check("a planted sealed receiver goes; a square makes a device", (k["device"].tolist(), n), ([1, 2, 4], {"read": 6, "kept": 3, "receiver_not_used": 1, "no_device_for_square": 1, "unknown_receiver": 1}))
 check("the values stay with their receiver", (k["time"].tolist(), k["c2"].tolist()), ([T0, T0 + 120, T0], [-141.0] * 3))
 refused("a row outside the month", lambda: R.keep(rows([(31 * DAY, "K1AB", "KIWI_0", "FN42")]), device, {1}, T0, T1), "outside the days")
-check("one locator all month, of 6 characters", R.one_locator([("A", "1", "FN42aa"), ("A", "1", "fn42AA"), ("A", "1", ""), ("B", "1", "FN42aa"), ("B", "1", "FN42ab"), ("C", "1", "FN42"), ("D", "1", "FN42aa"), ("D", "1", "FN42"), ("E", "1", "FN42zz")]),
+check("one locator all month, of 6 characters", R.one_locator([("A", "1", "FN42aa"), ("A", "1", "fn42AA"), ("A", "1", ""), ("B", "1", "FN42aa"), ("B", "1", "FN42ab"), ("C", "1", "FN42"), ("A", "1", None), ("F", "1", None), ("D", "1", "FN42aa"), ("D", "1", "FN42"), ("E", "1", "FN42zz")]),
       {("A", "1"): "FN42AA"})
 
 
@@ -196,7 +207,8 @@ level = (-140 + wave + rng.normal(0, 0.5, len(t))).astype("f4")
 curve = R.noise_curve(t, level, -75.0)
 check("a 14 dB daily cycle at local solar time", (round(R.swing(curve)), int(np.argmax(curve))), (14, 2))
 check("missing levels don't matter", round(R.swing(R.noise_curve(t, np.where(rng.random(len(t)) < .3, np.nan, level), -75.0))), 14)
-check("fewer than 18 hours has no swing", math.isnan(R.swing(np.where(np.arange(24) < 17, 1.0, np.nan))), True)
+check("a missing hour could hold the peak: no swing", (math.isnan(R.swing(np.where(np.arange(24) < 23, 1.0, np.nan))), R.swing(np.where(np.arange(24) < 18, 1.0, np.nan), 18)), (True, 0.0))
+check("an hour with 99 values has no median", int(np.isfinite(R.noise_curve(t[:720 * 3], level[:720 * 3], -75.0)).sum()), 0)
 
 per_day = rng.normal(0, 3, 40)                                                      # each day's noise above or below its usual
 nd, _ = R.solar(t, -75.0)
@@ -226,6 +238,14 @@ check("a path with 19 decodes isn't used", R.snr_curve(times[:19], paths[:19], s
 # ---- the verdicts ----
 check("where the interval lies", [R.verdict((0, lo, hi), 10, True) for lo, hi in ((10, 14), (9.9, 14), (6, 10), (6, 9.9))], ["confirmed", "unclear", "unclear", "contradicted"])
 check("and for the slope", [R.verdict((0, lo, hi), 0, False) for lo, hi in ((-1, -0.1), (-1, 0), (-1, 0.1), (0, 1), (0.1, 1))], ["confirmed", "unclear", "unclear", "unclear", "contradicted"])
+check("a value just under the limit isn't rounded up to it", R.verdict(R.median_interval([9.99996] * 10), 10, True), "contradicted")
+check("no read starts where it would meet the hour's other work", [(lambda f: f is None)(R.clear(dt.datetime(2026, 1, 1, 0, m))) for m in (0, 9, 26, 59)], [True] * 4)
+for m in (10, 20, 25):
+    refused(f"minute {m}", lambda: R.clear(dt.datetime(2026, 1, 1, 0, m)), "no read starts")
+try:
+    raise ValueError("K1ABC in FN42aa. Code: 241")
+except ValueError as e:
+    check("another failure's text isn't told", (R.told(e).startswith("FAILED: ValueError, server error 241, at test_m2"), "K1ABC" in R.told(e) or "FN42" in R.told(e)), (True, False))
 check("7 receivers with a value are too few", (R.median_interval([12.0] * 7 + [float("nan")] * 3), R.verdict(None, 10, True)), (None, "too few receivers"))
 mid, lo, hi = R.median_interval(list(range(8, 18)))
 check("an interval round the median", (mid, lo < mid < hi), (12.5, True))
@@ -250,7 +270,7 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
     import clickhouse_connect
     import duckdb
     from ionis_eval import splits
-    from ionis_extract import exclusion, guard
+    from ionis_extract import guard
     port = int(os.environ["IONIS_TEST_CH_PORT"])
     c = clickhouse_connect.get_client(host="127.0.0.1", port=port)
     for db in ("station", "wspr"):
@@ -274,30 +294,28 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
         c.command(f"INSERT INTO wspr.wsprdaemon_noise_silver SELECT toDateTime({T0} + 120 * n.number), rx_sign, rx_id, s.square, b, 'main',"
                   f" -140 + if(d.site_id <= 12, 8, 2) * cos(2 * pi() * ((n.number % 720) / 30 - 2) / 24) + (rand(1) % 100) / 100, if(n.number % 50 = 0, NULL, -141 + (rand(2) % 100) / 100),"
                   " if(n.number % 100 = 0, NULL, 0), false FROM (SELECT * FROM station.device) d JOIN station.site s USING (site_id) CROSS JOIN numbers(31 * 720) n CROSS JOIN (SELECT arrayJoin([103, 105, 107]) AS b) bb")
+        c.command(f"INSERT INTO wspr.wsprdaemon_noise_silver SELECT toDateTime({T0}), repeat('X', 70), 'KIWI_0', NULL, 103, 'main', -140, -141, 0, false")
         groups = grouping.build_groups([dict(zip(("site_id", "callsign", "square", "locators", "status"), r[1:])) for r in site])["group"]
-        real = exclusion.Sealed
+        R.clear = lambda now=None: None                 # the hour's window is tested above
 
-        class Fake:
-            """Seals receiver 24's callsign and one path block; the rest of the interface as the real one."""
-            checksum = "test"
-            blocks = {R.splits_code("RR99", "AA00")}
-            extra = set()
-            def __init__(self, spec, group, calls, seed): check("the groups come from the registry", group == groups, True)
-            def call(self, x): return x == name(24) or x in self.extra
-            def fingerprint(self): return "test"
+        def seal(stations=(), paths=()):
+            for p in D.glob("sealed.json*"):
+                p.unlink()
+            splits.write_spec(str(spec), {"name": "sealed", "stations": list(stations), "paths": list(paths), "time": None, "time_blocks": [], "purge": [],
+                                          "meta": {"seed": 28, "code_commit": "test", "inputs": {"x": "y"}, "created": "2026-01-01T00:00:00+00:00", "constants": splits.constants_checksum()}})
 
-        exclusion.Sealed = Fake
-        root = D / "extract"
+        far = splits.path_block("RR99", "AA00")
+        root, spec = D / "extract", D / "sealed.json"
         con = duckdb.connect()
         con.execute("SET TimeZone = 'UTC'")
 
-        def extract(receivers, tx=range(101, 107)):
+        def extract(receivers, tx=range(101, 107), grid="FN31"):
             files = []
             for i in range(31):
                 f = root / "tier_a" / f"2025/10/{dt.date(2025, 10, 1) + dt.timedelta(days=i)}.parquet"
                 f.parent.mkdir(parents=True, exist_ok=True)
                 rx = " UNION ALL ".join(f"SELECT {500 + r} AS rx_device, '{sq(r)}' AS rx_grid" for r in receivers)
-                con.execute(f"COPY (SELECT to_timestamp({T0 + i * DAY} + 1200 * n) AS cycle, rx_device::UINTEGER AS rx_device, rx_grid, b::INTEGER AS band, 'main' AS segment, t::UINTEGER AS tx_code, 'FN31' AS tx_grid,"
+                con.execute(f"COPY (SELECT to_timestamp({T0 + i * DAY} + 1200 * n) AS cycle, rx_device::UINTEGER AS rx_device, rx_grid, b::INTEGER AS band, 'main' AS segment, t::UINTEGER AS tx_code, '{grid}' AS tx_grid,"
                             f" 23::TINYINT AS tx_power_dbm, 'WSPR-2' AS mode, CASE WHEN n % 3 = 0 THEN 'not_decoded' ELSE 'decoded' END AS state, CASE WHEN n % 3 = 0 THEN NULL ELSE -10 - n % 7 END::TINYINT AS snr, 0.1::DOUBLE AS dt_recent_median"
                             f" FROM range(72) r(n), ({rx}), (SELECT unnest([103, 105, 107]) AS b), (SELECT unnest({list(tx)}) AS t)) TO '{f}' (FORMAT parquet)")
                 files.append({"path": f.relative_to(root).as_posix(), "sha256": manifest.sha256_file(f), "rows": 0})
@@ -308,11 +326,11 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
         land = np.full((60, 40), 11)
         land[20:40] = 21                                      # JO is 50-60 N, JN 40-50 N; half-degree cells from 60 N
         tiff(D / "land.tif", np.repeat(np.repeat(land, 12, 0), 12, 1), 64, 0.0, 60.0, 0.5 / 12)
-        spec = D / "sealed.json"
 
-        def go(digest, out):
-            spec.write_text("{}")
-            (D / "sealed.json.sha256").write_text("x")
+        R.GRID_SHA256 = manifest.sha256_file(D / "land.tif")
+
+        def go(digest, out, stations=(groups[24],), paths=(far,)):
+            seal(stations, paths)
             q = guard.Guard(clickhouse_connect.get_client(host="127.0.0.1", port=port), "m2-test", dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10), R.LIMITS, D / "STOP", memory_floor=0)
             try:
                 R.run(q, spec, D / "land.tif", root, digest, D / out)
@@ -323,7 +341,13 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
         go(good, "run")
         rep = json.loads((D / "run/reads.json").read_text())
         check("the sealed receiver is read, and dropped", (rep["receivers"]["sealed"], rep["noise"]["receiver_not_used"], rep["noise"]["kept"]), (1, 31 * 720 * 3, 23 * 31 * 720 * 3))
+        check("a name over 64 characters is dropped, not an error", rep["noise"]["unknown_receiver"], 1)
         check("the sealed copy is gone", [p.name for p in D.glob("sealed*")], [])
+        check("the extract it proved is recorded", rep["extract"]["sha256"], good)
+        refused_exit("select takes only that extract", ["select", str(D / "run"), "--extract", str(root), "--extract-sha256", "0" * 64], "STOPPED: not the extract")
+        before = (D / "run/snr.npy").read_bytes()
+        R.main(["select", str(D / "run"), "--extract", str(root), "--extract-sha256", good])
+        check("select gives the same again", (D / "run/snr.npy").read_bytes() == before, True)
         check("no name, and no sealed device, in anything kept", any(name(i).encode() in p.read_bytes() for p in (D / "run").iterdir() for i in range(1, 25)) or 524 in np.load(D / "run/noise.npy")["device"], False)
         check("both kinds of place are found", (rep["eligible"]["rural"], rep["eligible"]["suburban"]), (12, 11))
         res = R.analyse(D / "run")
@@ -331,20 +355,26 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
         check("a 16 dB rural cycle is confirmed and a 4 dB suburb differs", (b80["rms"]["rural_swing_10_db"], round(b80["rms"]["rural_swing_median_and_interval_db"][0]), b80["rms"]["suburban_differs"]), ("confirmed", 16, "confirmed"))
         check("levels that are missing on the server arrive missing", int(np.isnan(np.load(D / "run/noise.npy")["c2"]).sum()), 23 * 3 * math.ceil(31 * 720 / 50))
         check("and missing overload counts", int((np.load(D / "run/noise.npy")["ov"] < 0).sum()), 23 * 3 * math.ceil(31 * 720 / 100))
-        Fake.extra = {"T3TX"}
-        refused("a sealed transmitter in the extract stops it", lambda: go(good, "run2"), "1 sealed")
-        Fake.extra = set()
+        refused("a sealed transmitter in the extract stops it", lambda: go(good, "run2", (groups[24], groups[103])), "1 sealed")
         refused("a sealed receiver in the extract stops it", lambda: go(extract(range(1, 25)), "run3"), "1 sealed")
-        Fake.blocks = {R.splits_code("FN31", sq(1))}
-        refused("a sealed path in the extract stops it", lambda: go(extract(range(1, 24)), "run4"), "sealed")
-        Fake.blocks = set()
-        refused("a transmitter the registry lacks stops it", lambda: go(extract(range(1, 24), [101, 999]), "run5"), "registry lacks")
+        refused("a sealed path in the extract stops it", lambda: go(extract(range(1, 24)), "run4", paths=(splits.path_block("FN31", sq(1)),)), "sealed")
+        refused("a transmitter the registry lacks stops it", lambda: go(extract(range(1, 24), [101, 999]), "run5"), "can't be checked")
+        refused("and a receiver it lacks", lambda: go(extract([*range(1, 24), 90]), "run5b"), "can't be checked")
+        refused("and a transmission without a square", lambda: go(extract(range(1, 24), grid=""), "run5c"), "can't be checked")
         good = extract(range(1, 24))
         with open(root / "tier_a/2025/10/2025-10-09.parquet", "ab") as f:
             f.write(b"x")
         refused("a changed file stops it", lambda: go(good, "run6"), "not the file")
         refused("another extract stops it", lambda: go("0" * 64, "run7"), "not 000")
-        exclusion.Sealed = real
+        (D / "run8").mkdir()
+        try:
+            go(good, "run8")
+        except (FileExistsError, ValueError):
+            pass
+        check("a run that fails at once leaves no sealed copy", [p.name for p in D.glob("sealed*")], [])
+        R.GRID_SHA256 = "0" * 64
+        refused("another grid stops it", lambda: go(good, "run9"), "not the settlement grid")
+        check("nor does that", [p.name for p in D.glob("sealed*")], [])
     finally:
         for db in ("station", "wspr"):
             c.command(f"DROP DATABASE IF EXISTS {db}")

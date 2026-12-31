@@ -17,7 +17,8 @@ proves that again for what it takes from it, and stops if one is there. Nothing 
   are 21-30 and under 50 % are 30; otherwise not used.
 - Chosen: 10 of each, in order of the SHA-256 of the device number, one per station group. Fewer than 8 of either stops the run.
 - Clock: the receiver's local apparent solar time, for noise and SNR alike.
-- Noise curve: each solar hour's median less the receiver's own month median. Swing: highest hour less lowest. rms_level decides.
+- Noise curve: each solar hour's median, from 100 values or more, less the receiver's own month median. Swing: highest hour less lowest, and only
+  where all 24 hours have a value: a missing hour could hold the peak. rms_level decides.
 - SNR curve: decoded WSPR-2 SNR less transmit power, less the path's own month median; paths with 20 decodes in 6 or more hours. An hour is the
   median over paths of each path's median there, with 5 paths or more.
 - Day to day: for one path in one solar hour, each day's mean SNR less the mean over its days, against the receiver's mean noise in the same
@@ -25,7 +26,8 @@ proves that again for what it takes from it, and stops if one is there. Nothing 
 - Intervals are 95 %, by resampling receivers. Rural swing of 10 dB: confirmed if the interval of the median is wholly at or above 10,
   contradicted if wholly below, else unclear. Slope: confirmed if wholly below 0, contradicted if wholly above, else unclear.
 - Suburban differs: the root-mean-square difference of the two classes' mean curves against 10,000 shuffles of the labels, Holm-corrected over
-  80 and 40 m, at 5 %. Otherwise "not shown to differ".
+  80 and 40 m, at 5 %. Otherwise "not shown to differ". It takes the receivers with all 24 hours, 8 or more of each class, else "too few receivers",
+  which still counts as one of the two bands.
 - 20 m is reported and decides nothing.
 """
 
@@ -47,6 +49,13 @@ from ionis_extract import guard, manifest
 from ionis_m1.midday import _CALL, equation_of_time_h
 
 UTC = dt.timezone.utc
+
+
+class Refused(ValueError):
+    """This module's own stop. Its text holds counts, never a name or a locator."""
+
+
+GRID_SHA256 = "d79244241fa828025eea66884a156d3adaeab1015645ab3168d90d66c07dd384"      # the file the plan names
 FIRST, LAST = dt.date(2025, 10, 1), dt.date(2025, 11, 1)          # the day after the last
 BANDS = {103: "80 m", 105: "40 m", 107: "20 m"}
 DECIDING = (103, 105)
@@ -55,8 +64,9 @@ LIMITS = {"max_execution_time": 600, "max_memory_usage": 4_000_000_000, "max_thr
 ROW = np.dtype([("time", "<u4"), ("sign", "S64"), ("rx", "S64"), ("square", "S4"), ("band", "<i4"), ("eu", "u1"),
                 ("rms", "<f4"), ("c2", "<f4"), ("ov", "<i8"), ("off", "u1")])
 NOISE = np.dtype([("device", "<u4"), ("time", "<u4"), ("band", "<i4"), ("eu", "u1"), ("rms", "<f4"), ("c2", "<f4"), ("ov", "<i8"), ("off", "u1")])
-COLS = ("toUnixTimestamp(time), toFixedString(rx_sign, 64), toFixedString(rx_id, 64), toFixedString(ifNull(toString(rx_grid), ''), 4), band,"
+COLS = ("toUnixTimestamp(time), toFixedString(if(length(rx_sign) > 64, '', rx_sign), 64), toFixedString(if(length(rx_id) > 64, '', rx_id), 64), toFixedString(ifNull(toString(rx_grid), ''), 4), band,"
         " toUInt8(segment = 'eu'), toFloat32(ifNull(rms_level, nan)), toFloat32(ifNull(c2_level, nan)), ifNull(toInt64(ov), -1), toUInt8(off_grid)")
+PER_HOUR = 100                                                    # noise values a solar hour needs to have a median
 MIN_DAYS, MIN_CYCLES, PER_CLASS, FEWEST = 25, 648, 10, 8
 DRAWS, SHUFFLES, SEED = 10_000, 10_000, 28
 RURAL, BUILT, CITY = (11, 12, 13), (21, 22, 23, 30), 30
@@ -77,27 +87,48 @@ def ov_unknown(ov, ka9q, day, positive_days, near=7):
     return (ov < 0) | ((ov == 0) & ka9q & (day >= lo) & (day <= hi) & ~seen)
 
 
-def scheduled(cycles, decodes, split, most=14 * 86400):
-    """Whether WSPR-2 was being decoded on the band at each cycle: a decode by that receiver there before it and one after, at most 14 days
-    apart. The cycle's own decodes never count, or a heard signal would admit itself. No decode outside `split` (start, end) is used."""
+def scheduled(cycles, decodes, decodes_24h, split, most=14 * 86400):
+    """Whether WSPR-2 was being decoded on the band at each of one receiver's noise cycles there: a decode on that band before it and one after, at
+    most 14 days apart, and `decodes_24h` (any band, within a day, the trial's own left out) above 0. The cycle's own decodes never count, or a
+    heard signal would admit itself. No decode outside `split` (start, end) is used."""
     t = np.asarray(cycles, "i8")
+    active = np.nan_to_num(np.asarray(decodes_24h, float), nan=0.0) > 0
     d = np.unique(np.asarray(decodes, "i8"))
     d = d[(d >= split[0]) & (d < split[1])]
     before, after = np.searchsorted(d, t, side="left") - 1, np.searchsorted(d, t, side="right")
     ok = (before >= 0) & (after < len(d))
     out = np.zeros(len(t), bool)
     out[ok] = d[after[ok]] - d[before[ok]] <= most
-    return out
+    return out & active
+
+
+def runs(values):
+    """How long the run of equal values each one belongs to is. A missing value is a run of one."""
+    v = np.asarray(values, float)
+    if not len(v):
+        return np.zeros(0, "i8")
+    start = np.r_[True, ~(v[1:] == v[:-1])]
+    n = np.diff(np.r_[np.flatnonzero(start), len(v)])
+    return np.repeat(n, n)
 
 
 def repeated(values, run):
-    """Which values belong to `run` or more equal ones in a row (a failed measurement is written as a constant). Missing values break a run."""
-    v = np.asarray(values, float)
-    if not len(v):
-        return np.zeros(0, bool)
-    start = np.r_[True, ~(v[1:] == v[:-1])]
-    n = np.diff(np.r_[np.flatnonzero(start), len(v)])
-    return np.repeat(n, n) >= run
+    """Which values belong to `run` or more equal ones in a row (a failed measurement is written as a constant)."""
+    return runs(values) >= run
+
+
+def flat_floor(level, spread, run):
+    """Whether one day's levels are a flat floor: their 5th to 95th percentile spans under `spread` dB, or `run` or more in a row are equal."""
+    v = np.asarray(level, float)
+    ok = v[np.isfinite(v)]
+    return bool(len(ok) and (np.subtract(*np.quantile(ok, (0.95, 0.05))) < spread or repeated(v, run).any()))
+
+
+def diverged(rms, c2, typical, most, run):
+    """Which cycles' two measures can't both be right: their difference is over `most` dB from the receiver's `typical` one, or either is a
+    repeated constant. Without the second test a pair of constants would look like perfect agreement."""
+    rms, c2 = np.asarray(rms, float), np.asarray(c2, float)
+    return (np.abs(rms - c2 - typical) > most) | repeated(rms, run) | repeated(c2, run)
 
 
 # ---- the settlement grid ----
@@ -108,7 +139,7 @@ class Grid:
     def __init__(self, path):
         self.f = open(path, "rb")
         if self.f.read(4) != b"II*\0":
-            raise ValueError("not a little-endian TIFF")
+            raise Refused("not a little-endian TIFF")
         self.f.seek(struct.unpack("<I", self.f.read(4))[0])
         size, tags = {2: "c", 3: "H", 4: "I", 5: "II", 12: "d"}, {}
         for tag, kind, n, v in struct.iter_unpack("<HHI4s", self.f.read(struct.unpack("<H", self.f.read(2))[0] * 12)):
@@ -119,7 +150,7 @@ class Grid:
             tags[tag] = struct.unpack("<" + size[kind] * n, v[:want])
         for tag, value in ((258, 16), (259, 8), (277, 1), (317, 1), (339, 2)):
             if tags[tag] != (value,):
-                raise ValueError(f"TIFF tag {tag} is {tags[tag]}, not {value}")
+                raise Refused(f"TIFF tag {tag} is {tags[tag]}, not {value}")
         self.w, self.h, self.tw, self.th = (tags[t][0] for t in (256, 257, 322, 323))
         self.at, self.n = tags[324], tags[325]
         (self.dx, self.dy, _), (_, _, _, self.x0, self.y0, _) = tags[33550], tags[33922]
@@ -162,14 +193,14 @@ def locator_box(loc):
 
 def _month(column):
     if dt.datetime.combine(LAST, dt.time(), UTC) > splits.SEALED_FROM:
-        raise ValueError(f"{LAST} is past the start of the sealed period")
+        raise Refused(f"{LAST} is past the start of the sealed period")
     return f"{column} >= toDateTime('{FIRST} 00:00:00', 'UTC') AND {column} < toDateTime('{LAST} 00:00:00', 'UTC')"
 
 
 def keep(rows, device, usable, lo, hi):
     """(rows of usable receivers by device number, counts of what was dropped). `device` maps (sign, receiver, square) to a number."""
     if len(rows) and not (rows["time"].min() >= lo and rows["time"].max() < hi):
-        raise ValueError("a row outside the days asked for")
+        raise Refused("a row outside the days asked for")
     names, at = np.unique(rows[["sign", "rx", "square"]], return_inverse=True)
     ids = np.array([device.get((s.decode(), r.decode(), q.decode()), 0) for s, r, q in names.tolist()], "i8")
     good = np.array([i in usable for i in ids.tolist()], bool)
@@ -187,6 +218,7 @@ def keep(rows, device, usable, lo, hi):
 def fetch(client, device, usable, out):
     w = f"FROM wspr.wsprdaemon_noise_silver WHERE band IN ({', '.join(map(str, BANDS))}) AND {_month('time')}"
     lo, hi = (int(dt.datetime.combine(d, dt.time(), UTC).timestamp()) for d in (FIRST, LAST))
+    clear()
     client.before("the noise month", out)
     expected = client.query(f"SELECT count() {w}").result_rows[0][0]
     kept, total, left = [], {}, b""
@@ -206,7 +238,7 @@ def fetch(client, device, usable, out):
     finally:
         s.close()
     if left or total.get("read", 0) != expected:
-        raise ValueError(f"the noise month: {total.get('read', 0)} whole rows arrived, {expected} expected")
+        raise Refused(f"the noise month: {total.get('read', 0)} whole rows arrived, {expected} expected")
     return np.concatenate(kept), total
 
 
@@ -214,7 +246,7 @@ def one_locator(rows):
     """{(site name, receiver): its locator} where the month holds exactly one, of 6 characters. `rows`: (site, receiver, locator)."""
     seen = {}
     for site, rx, loc in rows:
-        if loc.strip():
+        if loc and loc.strip():             # none given says nothing about where it is
             seen.setdefault((site, rx), set()).add(loc.strip().upper())
     return {k: next(iter(v)) for k, v in seen.items() if len(v) == 1 and _LOC6.fullmatch(next(iter(v)))}
 
@@ -224,13 +256,13 @@ def month_files(root, expected):
     m = json.loads((Path(root) / manifest.MANIFEST).read_bytes())
     digest = hashlib.sha256(manifest.canonical(m)).hexdigest()
     if digest != expected:
-        raise ValueError(f"this extract is {digest}, not {expected}")
+        raise Refused(f"this extract is {digest}, not {expected}")
     out = []
     for i in range((LAST - FIRST).days):
         d = FIRST + dt.timedelta(days=i)
         f = [f for f in m["files"] if f["path"].endswith(f"/{d}.parquet")]
         if len(f) != 1 or manifest.sha256_file(Path(root) / f[0]["path"]) != f[0]["sha256"]:
-            raise ValueError(f"{d}: not the file the manifest records")
+            raise Refused(f"{d}: not the file the manifest records")
         out.append(str(Path(root) / f[0]["path"]))
     return out
 
@@ -267,17 +299,42 @@ def choose(devices, where, group):
             used.add(group[d])
     for c, v in out.items():
         if len(v) < FEWEST:
-            raise ValueError(f"only {len(v)} {c} receivers: stop and bring it back")
+            raise Refused(f"only {len(v)} {c} receivers: stop and bring it back")
     return out
 
 
+def forget(spec):
+    """Delete the sealed list's copy and everything beside it with its name."""
+    for p in Path(spec).parent.glob(Path(spec).name + "*"):
+        p.unlink()
+
+
+def clear(now=None):
+    """Refuse to start a read that would run into minutes 15 to 25 of the hour, which other work on the server uses."""
+    m = (now or dt.datetime.now(UTC)).minute
+    if 10 <= m <= 25:
+        raise Refused(f"minute {m}: no read starts from minute 10 to 25 of the hour")
+
+
 def run(client, spec, grid_path, extract, extract_sha, out):
+    """The reads, the proof and the choice. The sealed copy is deleted however this ends."""
+    try:
+        return _run(client, spec, grid_path, extract, extract_sha, out)
+    finally:
+        forget(spec)
+
+
+def _run(client, spec, grid_path, extract, extract_sha, out):
     from ionis_eval import grouping
     from ionis_extract import exclusion, sealed_coverage
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     guard.required(client)
+    if manifest.sha256_file(grid_path) != GRID_SHA256:
+        raise Refused("not the settlement grid the plan names")
+    files = month_files(extract, extract_sha)
     out, report = Path(out), {}
     out.mkdir(mode=0o700)
+    clear()
     client.before("the registry", out)
     v = {"version": 2}
     rows = client.query(sealed_coverage.SITES, parameters=v).result_rows
@@ -285,19 +342,19 @@ def run(client, spec, grid_path, extract, extract_sha, out):
     group = grouping.build_groups(sites)["group"]
     calls, square = {s["site_id"]: s["callsign"] for s in sites}, {s["site_id"]: s["square"] for s in sites}
     s = exclusion.Sealed(str(spec), group, calls, 28)
-    for p in Path(spec).parent.glob(Path(spec).name + "*"):
-        p.unlink()
+    forget(spec)
     print(f"registry: {len(sites):,} sites; sealed copy deleted", flush=True)
     listed = client.query("SELECT device_id, site_id, rx_sign, rx_id FROM station.device WHERE registry_version = {version:UInt32}", parameters=v).result_rows
     device = {(sign, rx, square[site]): int(d) for d, site, sign, rx in listed}
     if len(device) != len(listed) or 0 in device.values():
-        raise ValueError("two devices share a name and square, or one is numbered 0")
+        raise Refused("two devices share a name and square, or one is numbered 0")
     sealed = {int(d) for d, site, sign, _ in listed if s.call(sign) or s.call(calls[site])}
     unreadable = {int(d) for d, _, sign, _ in listed if not _CALL.fullmatch(sign.encode())} - sealed
     usable = {int(d) for d, *_ in listed} - sealed - unreadable
     report["receivers"] = {"registry_version": 2, "sites": len(sites), "devices": len(listed), "sealed": len(sealed), "unreadable_name": len(unreadable)}
     report["sealed"] = {"spec_sha256": s.checksum, "decides_by_sha256": s.fingerprint()}
 
+    clear()
     client.before("the locators", out)
     locators = one_locator(client.query(f"SELECT site, receiver, rx_loc FROM wspr.wsprdaemon_noise WHERE {_month('time')} GROUP BY site, receiver, rx_loc").result_rows)
     at = {device[sign, rx, loc[:4]]: loc for (sign, rx), loc in locators.items() if device.get((sign, rx, loc[:4])) in usable}
@@ -306,9 +363,9 @@ def run(client, spec, grid_path, extract, extract_sha, out):
     client.close()
     print(report, flush=True)
 
-    db = extract_db(month_files(extract, extract_sha))
+    db = extract_db(files)
     decodes = db.execute("SELECT DISTINCT rx_device, band, epoch(cycle)::BIGINT // 86400 FROM x WHERE state = 'decoded' AND mode = 'WSPR-2'").fetchall()
-    report["extract"] = prove(db, s, calls, sealed)
+    report["extract"] = {"sha256": extract_sha, **prove(db, s, calls, sealed, set(device.values()))}
     fit = eligible(noise, decodes, set(at))
     grid = Grid(grid_path)
     where = {d: place(grid.cells(*locator_box(at[d]))) for d in fit}
@@ -324,17 +381,18 @@ def run(client, spec, grid_path, extract, extract_sha, out):
     db.close()
 
 
-def prove(db, s, calls, sealed):
-    """That no sealed receiver, transmitter or path is in these days and bands of the extract; what was looked at. Any found stops the run."""
+def prove(db, s, calls, sealed, listed):
+    """That no sealed receiver, transmitter or path is in these days and bands of the extract, and that every one could be checked; what was looked at."""
     receivers, codes = ({r[0] for r in db.execute(f"SELECT DISTINCT {c} FROM x").fetchall()} for c in ("rx_device", "tx_code"))
-    pairs = [p for p in db.execute("SELECT DISTINCT tx_grid, rx_grid FROM x").fetchall()]
-    whole = [(a, b) for a, b in pairs if a and b]
-    unlisted = sum(c not in calls for c in codes)
-    found = len(receivers & sealed) + sum(c in calls and s.call(calls[c]) for c in codes) + sum(
-        splits_code(a, b) in s.blocks for a, b in whole)
-    if found or unlisted:
-        raise ValueError(f"the extract holds {found} sealed receivers, transmitters or paths and {unlisted} transmitters the registry lacks")
-    return {"receivers": len(receivers), "transmitters": len(codes), "pairs_of_squares": len(whole), "pairs_without_a_square": len(pairs) - len(whole), "sealed_found": 0}
+    pairs = db.execute("SELECT DISTINCT tx_grid, rx_grid FROM x").fetchall()
+    square = re.compile(r"[A-R]{2}[0-9]{2}")
+    unknown = sum(d not in listed for d in receivers) + sum(c not in calls for c in codes) + sum(not (a and b and square.fullmatch(a) and square.fullmatch(b)) for a, b in pairs)
+    if unknown:
+        raise Refused(f"{unknown} receivers, transmitters or pairs of squares in the extract can't be checked")
+    found = len(receivers & sealed) + sum(bool(s.call(calls[c])) for c in codes) + sum(splits_code(a, b) in s.blocks for a, b in pairs)
+    if found:
+        raise Refused(f"the extract holds {found} sealed receivers, transmitters or paths")
+    return {"receivers": len(receivers), "transmitters": len(codes), "pairs_of_squares": len(pairs), "sealed_found": 0, "unchecked": 0}
 
 
 def splits_code(a, b):
@@ -375,11 +433,11 @@ def solar(time, lon):
 
 
 def noise_curve(time, level, lon):
-    """24 hourly medians less the month's median; an hour with no value is nan."""
+    """24 hourly medians less the month's median; an hour with under PER_HOUR values is nan."""
     ok = np.isfinite(level)
     _, h = solar(time[ok], lon)
     v = level[ok].astype(float)
-    return np.array([np.median(v[h == i]) if (h == i).any() else np.nan for i in range(24)]) - (np.median(v) if len(v) else np.nan)
+    return np.array([np.median(v[h == i]) if (h == i).sum() >= PER_HOUR else np.nan for i in range(24)]) - (np.median(v) if len(v) else np.nan)
 
 
 def _by(keys):
@@ -433,10 +491,10 @@ def slope(time, path, snr, noise_time, noise, lon, days=5):
     return (float((x[use] * y[use]).sum() / sxx) if sxx > 0 else float("nan")), int(use.sum())
 
 
-def swing(curve):
-    """Highest hour less lowest, or nan when under 18 hours have a value."""
+def swing(curve, hours=24):
+    """Highest hour less lowest, or nan when under `hours` hours have a value: a missing one could hold the peak."""
     c = curve[np.isfinite(curve)]
-    return float(c.max() - c.min()) if len(c) >= 18 else float("nan")
+    return float(c.max() - c.min()) if len(c) >= hours else float("nan")
 
 
 def median_interval(values):
@@ -484,28 +542,26 @@ def distributions(noise, ka9q):
     n = n[np.lexsort((n["time"], n["device"], n["band"]))]
     for b, name in BANDS.items():
         r = n[n["band"] == b]
-        spread, runs, common, gap, edge = [], {"rms": [], "c2": []}, {"rms": [], "c2": []}, [], np.flatnonzero(np.diff(r["device"].astype("i8") * 100_000 + r["time"] // 86400)) + 1
+        spread, longest, common, gap, stuck, edge = [], {"rms": [], "c2": []}, {"rms": [], "c2": []}, [], [], np.flatnonzero(np.diff(r["device"].astype("i8") * 100_000 + r["time"] // 86400)) + 1
         middle = {int(d): float(np.nanmedian(g)) for d in np.unique(r["device"]) if np.isfinite(g := (r["rms"] - r["c2"])[r["device"] == d]).any()}
         for part in np.split(r, edge) if len(r) else []:
             if len(part) < 360:
                 continue
             v = part["rms"][np.isfinite(part["rms"])]
             spread.append(np.subtract(*np.quantile(v, (0.95, 0.05))) if len(v) else np.nan)
-            for c in runs:
+            for c in longest:
+                longest[c].append(int(runs(part[c]).max()))
                 v = part[c][np.isfinite(part[c])]
-                longest = 0
-                if len(v):
-                    s = np.flatnonzero(np.r_[True, v[1:] != v[:-1], True])
-                    longest = int(np.diff(s).max())
-                runs[c].append(longest)
                 common[c].append(np.unique(v, return_counts=True)[1].max() / len(v) if len(v) else np.nan)
+            stuck.append(repeated(part["rms"], 30) | repeated(part["c2"], 30))
             gap.append(np.abs(part["rms"] - part["c2"] - middle.get(int(part["device"][0]), np.nan)))
         rx = np.isin(r["device"], list(ka9q))
         o = lambda m: {"cycles": int(m.sum()), "missing": int((r["ov"][m] < 0).sum()), "above_0": int((r["ov"][m] > 0).sum())}
         out[name] = {"quantiles": Q, "receiver_days": len(spread), "rms_5_to_95_spread_db": q(np.array(spread)),
-                     "longest_run_of_one_value": {c: q(np.array(v, float)) for c, v in runs.items()},
+                     "longest_run_of_one_value": {c: q(np.array(v, float)) for c, v in longest.items()},
                      "share_of_the_commonest_value": {c: q(np.array(v)) for c, v in common.items()},
                      "rms_less_c2_from_its_own_median_db": q(np.concatenate(gap)) if gap else None,
+                     "cycles_in_a_run_of_30_or_more_equal_values": int(np.concatenate(stuck).sum()) if stuck else 0, "cycles_looked_at": sum(map(len, stuck)),
                      "overload_other_receivers": o(~rx), "overload_ka9q": o(rx), "ka9q_receivers": len(np.unique(r["device"][rx]))}
     return out
 
@@ -519,6 +575,7 @@ def analyse(out):
     p = {m: {} for m in ("rms", "c2")}
     for b, name in BANDS.items():
         per, curves = [], {m: {"rural": [], "suburban": []} for m in p}
+        exact = {m: {"rural": [], "suburban": [], "slope": []} for m in p}                   # judged unrounded
         for cls, ids in c["chosen"].items():
             for d in ids:
                 n = noise[(noise["device"] == d) & (noise["band"] == b) & (noise["eu"] == 0)]
@@ -528,26 +585,27 @@ def analyse(out):
                     curve = noise_curve(n["time"], n[m], lon)
                     curves[m][cls].append(curve)
                     k, cells = slope(s["time"], s["path"], s["snr"], n["time"], n[m], lon)
+                    exact[m][cls].append(swing(curve))
+                    exact[m]["slope"].append(k)
                     row[m] = {"curve_db": clean(curve), "swing_db": num(swing(curve)), "slope": num(k), "slope_cells": cells}
                 x, paths = snr_curve(s["time"], s["path"], s["snr"], lon)
                 both = np.isfinite(x) & np.isfinite(curves["rms"][cls][-1])
-                row["snr"] = {"curve_db": clean(x), "swing_db": num(swing(x)), "paths": paths, "decodes": len(s),
+                row["snr"] = {"curve_db": clean(x), "swing_db": num(swing(x, 18)), "paths": paths, "decodes": len(s),
                               "correlation_with_rms": num(np.corrcoef(x[both], curves["rms"][cls][-1][both])[0, 1]) if both.sum() >= 18 else None}
                 per.append(row)
-        nan = lambda v: float("nan") if v is None else v
         band = {"decides": b in DECIDING, "receivers": per}
         for m in p:
-            a, z = (np.array(curves[m][k]) for k in ("rural", "suburban"))
-            rural, sub, k = (median_interval([nan(r[m][f]) for r in per if cl in (None, r["class"])]) for f, cl in (("swing_db", "rural"), ("swing_db", "suburban"), ("slope", None)))
-            ok = np.isfinite(a).all() and np.isfinite(z).all()
-            diff, pv = labels_differ(a, z) if ok else (float("nan"), 1.0)
-            p[m][b] = pv
+            a, z = (np.array([v for v in curves[m][k] if np.isfinite(v).all()]) for k in ("rural", "suburban"))
+            rural, sub, k = (median_interval(exact[m][w]) for w in ("rural", "suburban", "slope"))
+            tested = min(len(a), len(z)) >= FEWEST
+            diff, p[m][b] = labels_differ(a, z) if tested else (float("nan"), None)
             band[m] = {"rural_swing_median_and_interval_db": rural, "rural_swing_10_db": verdict(rural, 10, True), "suburban_swing_median_and_interval_db": sub,
-                       "class_curves_rms_difference_db": num(diff), "class_labels_p": pv, "slope_median_and_interval": k, "slope_below_0": verdict(k, 0, False)}
+                       "class_curves_rms_difference_db": num(diff), "class_labels_p": p[m][b], "receivers_with_all_hours": [len(a), len(z)],
+                       "slope_median_and_interval": k, "slope_below_0": verdict(k, 0, False)}
         result["bands"][name] = band
     for m in p:
-        for b, held in holm({b: p[m][b] for b in DECIDING}).items():
-            result["bands"][BANDS[b]][m]["suburban_differs"] = "confirmed" if held else "not shown to differ"
+        for b, held in holm({b: 1.0 if p[m][b] is None else p[m][b] for b in DECIDING}).items():
+            result["bands"][BANDS[b]][m]["suburban_differs"] = "too few receivers" if p[m][b] is None else "confirmed" if held else "not shown to differ"
     result["dt_recent_median"] = c["dt_recent_median"]
     result["dc4_distributions"] = distributions(noise, set(c["ka9q"]))
     (out / "result.json").write_text(json.dumps(result, indent=1))
@@ -561,23 +619,36 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("step", choices=["run", "select", "analyse"])
     p.add_argument("out")
-    for a in ("--sealed", "--host", "--end", "--grid", "--grid-sha256", "--extract", "--extract-sha256"):
+    for a in ("--sealed", "--host", "--end", "--grid", "--extract", "--extract-sha256"):
         p.add_argument(a)
     a = p.parse_args(argv)
     if a.step == "analyse":
         return analyse(a.out)
-    if a.step == "select":
-        return select(Path(a.out), extract_db(month_files(a.extract, a.extract_sha256)))
     try:
-        if manifest.sha256_file(a.grid) != a.grid_sha256:
-            raise ValueError("not the settlement grid the plan names")
+        if a.step == "select":
+            proved = json.loads((Path(a.out) / "reads.json").read_text())["extract"]["sha256"]
+            if a.extract_sha256 != proved:
+                raise Refused("not the extract `run` proved holds nothing sealed")
+            return select(Path(a.out), extract_db(month_files(a.extract, proved)))
         import clickhouse_connect
         c = guard.Guard(clickhouse_connect.get_client(host=a.host, port=8123, send_receive_timeout=660), "v28-step9",
                         dt.datetime.fromisoformat(a.end), LIMITS, Path(f"{a.out}.STOP"), local_disk_floor=100 * guard.GIB)
         run(c, a.sealed, a.grid, a.extract, a.extract_sha256, a.out)
+    except Exception as e:
+        raise SystemExit(told(e)) from None
     finally:
-        for f in Path(a.sealed).parent.glob(Path(a.sealed).name + "*"):
-            f.unlink()
+        if a.sealed:
+            forget(a.sealed)
+
+
+def told(e):
+    """What may be said of a failure: our own stops whole; of any other only its kind, the server's error number and where, for its text could name a station."""
+    import traceback
+    if isinstance(e, (Refused, guard.Stopped)):
+        return f"STOPPED: {e}"
+    code = re.search(r"(?:Code: |error code )(\d+)", str(e))
+    at = " < ".join(f"{Path(f.filename).name}:{f.lineno}" for f in reversed(traceback.extract_tb(e.__traceback__)[-6:]))
+    return f"FAILED: {type(e).__name__}{f', server error {code[1]}' if code else ''}, at {at}"
 
 
 if __name__ == "__main__":
