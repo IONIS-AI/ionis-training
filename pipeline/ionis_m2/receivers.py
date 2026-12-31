@@ -1,6 +1,6 @@
 """M2, the receivers (V28 plan DC1 and DC4; first-run plan step 9; ionis-devel planning/V28-M2-RECEIVERS-PLAN.md).
 
-Does a receiver's noise follow the daily cycle DC1 expects, at rural and at suburban sites, and does its SNR on its own paths move with it?
+Does a rural receiver's noise follow the daily cycle DC1 expects, and does its SNR on its own paths move with it? Suburban ones are shown, not judged.
 One month, October 2025, on 80 (main segment), 40 and 20 m, for receivers chosen by rule.
 
     run      three reads on the server, then the proof that October's part of the extract holds nothing sealed; writes the kept rows and places
@@ -16,10 +16,12 @@ proves that again for what it takes from it, and stops if one is there. Nothing 
   one locator reported all month, of 6 characters. It gave 2 suburban stations, and the run stopped before any level was looked at.
 - The ladder, fixed then and before any further count: A, each band on its own; B, A with 20 days; C, B with 576 cycles. The first whose choice has 8 or
   more of each class on both 80 and 40 m is the rule; if none has, stop. Every rung's count is reported.
+- No rung had (2 or 3 suburban stations). Decided then, with no level, swing or slope yet looked at: the rural receivers of the first rule are judged alone; the
+  suburban ones of rung B, unless their station is already there as rural, are shown as curves with "too few to judge" and no figure. Whether suburban noise has another
+  daily cycle is not answered.
 - Place: the settlement grid's land cells whose centres lie in that locator. Rural if 90 % or more are classes 11-13; suburban if 50 % or more
   are 21-30 and under 50 % are 30; otherwise not used.
-- Chosen: 10 of each, in order of the SHA-256 of the device number, one per station group. The bands may rest on
-  different receivers, so they aren't compared as if they were the same stations.
+- Chosen: 10 of each, in order of the SHA-256 of the device number, one per station group.
 - Clock: the receiver's local apparent solar time, for noise and SNR alike.
 - Noise curve: each solar hour's median, from 100 values or more, less the receiver's own month median. Swing: highest hour less lowest, and only
   where all 24 hours have a value: a missing hour could hold the peak. rms_level decides.
@@ -29,9 +31,6 @@ proves that again for what it takes from it, and stops if one is there. Nothing 
   days and hour likewise; 5 days or more. One least-squares slope per receiver and band; the band's is their median.
 - Intervals are 95 %, by resampling receivers. Rural swing of 10 dB: confirmed if the interval of the median is wholly at or above 10,
   contradicted if wholly below, else unclear. Slope: confirmed if wholly below 0, contradicted if wholly above, else unclear.
-- Suburban differs: the root-mean-square difference of the two classes' mean curves against 10,000 shuffles of the labels, Holm-corrected over
-  80 and 40 m, at 5 %. Otherwise "not shown to differ". It takes the receivers with all 24 hours, 8 or more of each class, else "too few receivers",
-  which still counts as one of the two bands.
 - 20 m is reported and decides nothing.
 """
 
@@ -76,7 +75,7 @@ PER_CLASS, FEWEST = 10, 8
 FIRST_RULE = ("first", False, 25, 648)                            # name, each band on its own, days, cycles of a day
 LADDER = (("A", True, 25, 648), ("B", True, 20, 648), ("C", True, 20, 576))
 NOISE_SHA256 = "7b27917b1379071bca577e17e7335c5754633ffec9a8fd56df9fbbba298cd4a7"     # the first run's noise file: usable receivers only
-DRAWS, SHUFFLES, SEED = 10_000, 10_000, 28
+DRAWS, SEED = 10_000, 28
 RURAL, BUILT, CITY = (11, 12, 13), (21, 22, 23, 30), 30
 _LOC6 = re.compile(r"[A-R]{2}[0-9]{2}[A-X]{2}")
 KA9Q = "KA9Q"
@@ -316,14 +315,24 @@ def choose(devices, where, group):
 
 
 def climb(counts, decodes, where, group):
-    """(the rung used or None, {band: {class: [device, ...]}}, every rung's counts). The first rule is counted beside the ladder, never used."""
-    report, used, chosen = {}, None, None
+    """(the first rung with enough or None, {rule: {band: {class: [device, ...]}}}, every rule's counts)."""
+    report, used, chosen = {}, None, {}
     for name, alone, days, cycles in (FIRST_RULE, *LADDER):
-        got = {b: choose(eligible(counts, decodes, where, [b] if alone else list(BANDS), days, cycles), where, group) for b in BANDS}
+        got = chosen[name] = {b: choose(eligible(counts, decodes, where, [b] if alone else list(BANDS), days, cycles), where, group) for b in BANDS}
         report[name] = {"each_band_alone": alone, "days": days, "cycles": cycles, "chosen": {BANDS[b]: {c: len(v) for c, v in x.items()} for b, x in got.items()}}
         if used is None and alone and all(len(v) >= FEWEST for b in DECIDING for v in got[b].values()):
-            used, chosen = name, got
+            used = name
     return used, chosen, report
+
+
+def decided(chosen, group):
+    """{band: {"rural": judged, "suburban": shown}}: the first rule's rural receivers, and rung B's suburban ones at other stations."""
+    out = {}
+    for b in BANDS:
+        rural = chosen["first"][b]["rural"]
+        there = {group[d] for d in rural}
+        out[b] = {"rural": rural, "suburban": [d for d in chosen["B"][b]["suburban"] if group[d] not in there]}
+    return out
 
 
 def forget(spec):
@@ -462,15 +471,18 @@ def splits_code(a, b):
 
 
 def select(out, db):
-    """Choose the receivers from what was kept, by the ladder, and take their decoded signals from the extract. No server, no sealed list."""
+    """Count the ladder from what was kept, choose the receivers as decided when it ended with too few, and take their decoded signals from the extract. No server, no sealed list."""
     e = json.loads((out / "places.json").read_text())
     decodes = {tuple(map(int, r)) for r in db.execute("SELECT DISTINCT rx_device, band, epoch(cycle)::BIGINT // 86400 FROM x WHERE state = 'decoded' AND mode = 'WSPR-2'").fetchall()}
     by_device = lambda name: {int(d): v for d, v in e[name].items()}
     used, chosen, ladder = climb(day_counts(np.load(out / "noise.npy")), decodes, by_device("where"), by_device("group"))
     (out / "ladder.json").write_text(json.dumps({"used": used, "rungs": ladder}, indent=1))
     print("ladder", json.dumps(ladder), "used", used, flush=True)
-    if used is None:
-        raise Refused(f"rung D: no rung has {FEWEST} stations of each class on both bands")
+    if used is not None:
+        raise Refused(f"rung {used} has enough stations of both classes: what was decided for too few doesn't apply")
+    chosen = decided(chosen, by_device("group"))
+    if any(len(chosen[b]["rural"]) < FEWEST for b in DECIDING):
+        raise Refused(f"fewer than {FEWEST} rural stations")
     every = sorted({d for x in chosen.values() for v in x.values() for d in v})
     ids = ", ".join(map(str, every))
     db.execute(f"CREATE TEMP TABLE got AS SELECT rx_device AS device, band, epoch(cycle)::BIGINT AS time, tx_code, ifNull(tx_grid, '') AS g, snr::DOUBLE - tx_power_dbm AS snr"
@@ -483,9 +495,9 @@ def select(out, db):
     dtq = db.execute("SELECT band, quantile_cont(m, [0.001, 0.01, 0.05, 0.5, 0.95, 0.99, 0.999]), count(*), count(*) FILTER (m IS NULL), avg((abs(m) > 1)::INT)"
                      " FROM (SELECT band, rx_device, cycle, any_value(dt_recent_median) AS m FROM x GROUP BY ALL) GROUP BY band ORDER BY band").fetchall()
     (out / "chosen.json").write_text(json.dumps({
-        "rung": used, "chosen": chosen, "longitude": {d: e["longitude"][str(d)] for d in every}, "ka9q": e["ka9q"], "decodes": len(kept),
+        "chosen": chosen, "longitude": {d: e["longitude"][str(d)] for d in every}, "ka9q": e["ka9q"], "decodes": len(kept),
         "dt_recent_median": {BANDS[b]: {"quantiles_0.1_1_5_50_95_99_99.9": q, "receiver_cycles": n, "missing": k, "share_beyond_1_s": f} for b, q, n, k, f in dtq}}))
-    print("chosen on any band", len(every), "decodes", len(kept), flush=True)
+    print("chosen", {BANDS[b]: {c: len(v) for c, v in x.items()} for b, x in chosen.items()}, "decodes", len(kept), flush=True)
 
 
 # ---- measuring ----
@@ -582,26 +594,6 @@ def verdict(interval, limit, confirmed_above):
     return "confirmed" if (above if confirmed_above else below) else "contradicted" if (below if confirmed_above else lo > limit) else "unclear"
 
 
-def labels_differ(rural, suburban):
-    """The p-value of the difference of the two classes' mean curves, by shuffling which receiver is which."""
-    x, n = np.concatenate([rural, suburban]), len(rural)
-    stat = lambda a, b: np.sqrt(((a - b) ** 2).mean(-1))
-    seen, rng, more = stat(x[:n].mean(0), x[n:].mean(0)), np.random.default_rng(SEED), 0
-    for _ in range(SHUFFLES):
-        p = rng.permutation(len(x))
-        more += stat(x[p[:n]].mean(0), x[p[n:]].mean(0)) >= seen - 1e-12
-    return float(seen), (1 + more) / (1 + SHUFFLES)
-
-
-def holm(p, level=0.05):
-    """{name: whether it holds} for the p-values, corrected for how many there are."""
-    out, going = {}, True
-    for i, (k, v) in enumerate(sorted(p.items(), key=lambda kv: kv[1])):
-        going = going and v <= level / (len(p) - i)
-        out[k] = going
-    return out
-
-
 def distributions(noise, ka9q):
     """What October holds for each DC4 check, over every usable receiver, by band: the limits are proposed from this, by a person."""
     out, Q = {}, (0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99)
@@ -640,47 +632,40 @@ def analyse(out):
     clean = lambda v: [round(float(x), 3) if np.isfinite(x) else None for x in v]
     num = lambda x: round(float(x), 4) if np.isfinite(x) else None
     result = {"decided": re.sub(r"\s+", " ", __doc__.split("**Decided before any data was read:**")[1]).strip(), "month": str(FIRST)[:7], "ladder": json.loads((out / "ladder.json").read_text()), "bands": {}}
-    on = {b: {d for v in c["chosen"][str(b)].values() for d in v} for b in BANDS}
-    result["receivers_on_both_80_and_40_m"] = len(on[103] & on[105])
-    p = {m: {} for m in ("rms", "c2")}
     for b, name in BANDS.items():
-        per, curves = [], {m: {"rural": [], "suburban": []} for m in p}
-        exact = {m: {"rural": [], "suburban": [], "slope": []} for m in p}                   # judged unrounded
+        per, exact = [], {m: {"swing": [], "slope": []} for m in ("rms", "c2")}               # judged unrounded
         for cls, ids in c["chosen"][str(b)].items():
             for d in ids:
                 n = noise[(noise["device"] == d) & (noise["band"] == b) & (noise["eu"] == 0)]
                 s = snr[(snr["device"] == d) & (snr["band"] == b)]
                 lon, row = c["longitude"][str(d)], {"device": d, "class": cls}
-                for m in p:
-                    curve = noise_curve(n["time"], n[m], lon)
-                    curves[m][cls].append(curve)
-                    k, cells = slope(s["time"], s["path"], s["snr"], n["time"], n[m], lon)
-                    exact[m][cls].append(swing(curve))
-                    exact[m]["slope"].append(k)
-                    row[m] = {"curve_db": clean(curve), "swing_db": num(swing(curve)), "slope": num(k), "slope_cells": cells}
                 x, paths = snr_curve(s["time"], s["path"], s["snr"], lon)
-                both = np.isfinite(x) & np.isfinite(curves["rms"][cls][-1])
-                row["snr"] = {"curve_db": clean(x), "swing_db": num(swing(x, 18)), "paths": paths, "decodes": len(s),
-                              "correlation_with_rms": num(np.corrcoef(x[both], curves["rms"][cls][-1][both])[0, 1]) if both.sum() >= 18 else None}
+                row["snr"] = {"curve_db": clean(x)}
+                for m in exact:
+                    curve = noise_curve(n["time"], n[m], lon)
+                    row[m] = {"curve_db": clean(curve)}
+                    if cls != "rural":                                                       # shown, never given a figure
+                        continue
+                    k, cells = slope(s["time"], s["path"], s["snr"], n["time"], n[m], lon)
+                    exact[m]["swing"].append(swing(curve))
+                    exact[m]["slope"].append(k)
+                    row[m].update(swing_db=num(swing(curve)), slope=num(k), slope_cells=cells)
+                    if m == "rms":
+                        both = np.isfinite(x) & np.isfinite(curve)
+                        row["snr"].update(swing_db=num(swing(x, 18)), paths=paths, decodes=len(s),
+                                          correlation_with_rms=num(np.corrcoef(x[both], curve[both])[0, 1]) if both.sum() >= 18 else None)
                 per.append(row)
-        band = {"decides": b in DECIDING, "receivers": per}
-        for m in p:
-            a, z = (np.array([v for v in curves[m][k] if np.isfinite(v).all()]) for k in ("rural", "suburban"))
-            rural, sub, k = (median_interval(exact[m][w]) for w in ("rural", "suburban", "slope"))
-            tested = min(len(a), len(z)) >= FEWEST
-            diff, p[m][b] = labels_differ(a, z) if tested else (float("nan"), None)
-            band[m] = {"rural_swing_median_and_interval_db": rural, "rural_swing_10_db": verdict(rural, 10, True), "suburban_swing_median_and_interval_db": sub,
-                       "class_curves_rms_difference_db": num(diff), "class_labels_p": p[m][b], "receivers_with_all_hours": [len(a), len(z)],
-                       "slope_median_and_interval": k, "slope_below_0": verdict(k, 0, False)}
+        band = {"decides": b in DECIDING, "receivers": per, "suburban": f"{len(c['chosen'][str(b)]['suburban'])} stations, chosen by rung B: too few to judge"}
+        for m in exact:
+            rural, k = median_interval(exact[m]["swing"]), median_interval(exact[m]["slope"])
+            band[m] = {"rural_receivers": len(exact[m]["swing"]), "with_all_24_hours": int(np.isfinite(exact[m]["swing"]).sum()), "swing_median_and_interval_db": rural,
+                       "swing_10_db": verdict(rural, 10, True), "slope_median_and_interval": k, "slope_below_0": verdict(k, 0, False)}
         result["bands"][name] = band
-    for m in p:
-        for b, held in holm({b: 1.0 if p[m][b] is None else p[m][b] for b in DECIDING}).items():
-            result["bands"][BANDS[b]][m]["suburban_differs"] = "too few receivers" if p[m][b] is None else "confirmed" if held else "not shown to differ"
     result["dt_recent_median"] = c["dt_recent_median"]
     result["dc4_distributions"] = distributions(noise, set(c["ka9q"]))
     (out / "result.json").write_text(json.dumps(result, indent=1))
     for name, band in result["bands"].items():
-        print(name, json.dumps({m: {k: v for k, v in band[m].items()} for m in p}), flush=True)
+        print(name, band["suburban"], json.dumps({m: band[m] for m in ("rms", "c2")}), flush=True)
     return result
 
 
