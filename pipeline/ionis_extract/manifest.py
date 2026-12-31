@@ -20,6 +20,7 @@ FORMAT = "ionis-extract/1"
 MANIFEST = "manifest.json"
 CHECKSUM = "MANIFEST.sha256"
 _CHUNK = 1 << 20
+FINDER = ".DS_Store"      # macOS Finder writes one into any folder it shows. It is never data, so its presence isn't a change
 
 
 def sha256_file(path):
@@ -122,7 +123,7 @@ def verify(root, expected=None):
     if expected is not None and digest != expected:
         raise ValueError(f"this extract is {digest}, not the {expected} the run names")
     listed = {f["path"] for f in m["files"]}
-    present = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()} - {MANIFEST, CHECKSUM}
+    present = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and p.name != FINDER} - {MANIFEST, CHECKSUM}
     if present != listed:
         raise ValueError(f"files differ from the manifest: unlisted {sorted(present - listed)[:5]}, "
                          f"missing {sorted(listed - present)[:5]}")

@@ -45,6 +45,8 @@ from common.train_common import (  # noqa: E402  (V22's own code)
     IonisGate, clamp_sidecars, engineer_features, get_optimizer_groups, init_defibrillator,
 )
 
+from ionis_extract import preflight as data_preflight  # noqa: E402
+
 MIN_TORCH = (2, 14)
 CLAMP_LO, CLAMP_HI = 0.5, 2.0
 
@@ -119,6 +121,26 @@ def preflight(cfg, recipe, data_root):
     if problems:
         raise SystemExit("Preflight refused:\n  - " + "\n  - ".join(problems))
     return checksums
+
+
+def preflight_only(cfg, run_dir, logf):
+    """Check a V28 configuration's frozen inputs and record the result. Trains nothing."""
+    problems = [f"{k} not set: start through the ionis-run wrapper" for k in ("IONIS_GIT_COMMIT", "IONIS_LOCK_SHA256") if not os.environ.get(k)]
+    got = None
+    try:
+        got = data_preflight.check(cfg, REPO / "pipeline" / "configs")
+    except ValueError as e:
+        problems.append(str(e))
+    if problems:
+        raise SystemExit("Preflight refused:\n  - " + "\n  - ".join(problems))
+    path = run_dir / "manifest.json"
+    atomic_write_json(path, {
+        "kind": "preflight only: nothing was trained", "config": cfg, "verified": got, "git_commit": os.environ["IONIS_GIT_COMMIT"],
+        "lockfile_sha256": os.environ["IONIS_LOCK_SHA256"], "torch": torch.__version__, "numpy": np.__version__, "duckdb": duckdb.__version__,
+        "python": platform.python_version(), "os": platform.mac_ver()[0] or platform.platform(), "machine": platform.node(),
+        "finished_utc": dt.datetime.now(dt.timezone.utc).isoformat()})
+    os.chmod(path, 0o444)
+    log("preflight passed: claim, extract, solar, training dates, sealed exclusion, registry check, metrics file", logf)
 
 
 def build_model(recipe, device):
@@ -379,10 +401,23 @@ def main():
     ap.add_argument("--seeds", help="comma-separated subset of the config's seeds")
     ap.add_argument("--epochs", type=int, help="override epochs (smoke tests only; labelled in the manifest)")
     ap.add_argument("--fraction", type=float, default=1.0, help="use this fraction of training rows (smoke tests only)")
+    ap.add_argument("--preflight-only", action="store_true", help="check a V28 configuration's frozen inputs, record the result, train nothing")
     args = ap.parse_args()
 
     cfg_path = Path(args.config).resolve()
     cfg = json.loads(cfg_path.read_text())
+    if args.preflight_only or "tier_a" in cfg["data"]:
+        if not args.preflight_only:
+            raise SystemExit("refusing to train: there is no V28 run type yet; use --preflight-only")
+        if args.run_id:
+            raise SystemExit("a preflight is never resumed: leave --run-id out")
+        run_dir = Path(args.runs_dir) / cfg["name"] / dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        run_dir.mkdir(parents=True)
+        with open(run_dir / "run.log", "a") as logf:
+            log(f"preflight of {cfg_path.name}", logf)
+            preflight_only(cfg, run_dir, logf)
+        print(f"RUN_DIR={run_dir}")
+        return
     recipe = json.loads((REPO / cfg["recipe"]).read_text())
     data_root = Path(os.environ.get(cfg["data"]["root_env"], os.path.expanduser(cfg["data"]["root_default"])))
     seeds = [int(s) for s in args.seeds.split(",")] if args.seeds else cfg["seeds"]
