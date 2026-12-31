@@ -1,0 +1,13 @@
+{
+  "name": "v28-data-preflight",
+  "purpose": "M0b gate for V28: the frozen extract, its solar part and the metrics file pass preflight through ionis-run. It trains nothing; run it with --preflight-only.",
+  "claim": "hindcast",
+  "data": {
+    "tier_a": {"root": "~/ionis-extracts/e2-v28/tier_a", "manifest": "d20cd6c9020b82f60e03e30832b30cc8d973eb6d1fc005e96d8c62c9080a0fc6"},
+    "solar": {"root": "~/ionis-extracts/e2-v28/solar", "manifest": "6ad28d2f27ebca76cdd10ffde9cbfec49d6f0d791c6fc6ea6472539a11161e6a"},
+    "sealed_spec_sha256": "b3b463005e117d6ce5790dbea1b49aa737c77c33c97a625d57c9cc57633725c2",
+    "registry_check_sha256": "322c482a5d45a54732f0f5fe39bf6f43c0f1c4d1f44c16965d72413aa36d4b20",
+    "ionis_core_commit": "6838342cfb7e0036478dcfee8892ec9d2071262f"
+  },
+  "metrics": {"file": "ionis-metrics-v1.json", "sha256": "0a55c463404d951b68da6faaccf490cff31687259b81fded6b77dea6a0388f76"}
+}

@@ -3,7 +3,8 @@
 How the evaluation harness defines every split of V28's evaluation, and how the sealed final check set is
 guarded. It implements the training workflow §11.2, §11.3 and §11.5 (ionis-devel
 planning/IONIS-TRAINING-WORKFLOW.md), the plan's M0, and the E2 contract's upstream exclusion. Where this and
-those differ, they govern. Status: **accepted, revision 9 (2026-12-28).** Revision 6 was accepted, then its co-location groups failed at real
+those differ, they govern; above them all, the training protocol does
+(ionis-devel planning/IONIS-TRAINING-PROTOCOL.md, whose section 11 lists where it changes this page). Status: **accepted, revision 9 (2026-12-28).** Revision 6 was accepted, then its co-location groups failed at real
 scale (§1, measured); revisions 7–10 replaced them with callsign identities joined at identical locators of fixed sites, after every
 critical finding; revisions 1–5 were rejected by review; the changes answer them point by point (end of file).
 

@@ -10,9 +10,11 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 [ $# -ge 1 ] || { echo "usage: ionis-run <config.json> [--seeds 1,2] [--epochs N --fraction F]"; exit 2; }
 
-if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
-  echo "ionis-run: refusing to start: uncommitted changes to tracked files in $REPO" >&2
-  git -C "$REPO" status --short --untracked-files=no >&2
+# Changed tracked files anywhere, and new files where the code and configurations live: an uncommitted module could be imported unrecorded.
+DIRTY="$(git -C "$REPO" status --porcelain --untracked-files=no; git -C "$REPO" ls-files --others --exclude-standard -- pipeline versions)"
+if [ -n "$DIRTY" ]; then
+  echo "ionis-run: refusing to start: uncommitted changes or files in $REPO" >&2
+  echo "$DIRTY" >&2
   exit 1
 fi
 export IONIS_GIT_COMMIT="$(git -C "$REPO" rev-parse HEAD)"

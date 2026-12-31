@@ -1,0 +1,249 @@
+{
+  "name": "ionis-metrics",
+  "version": 1,
+  "protocol": "IONIS-TRAINING-PROTOCOL.md",
+  "inherited_by": "every V28 run configuration, by the sha256 of this file; a run may add diagnostics, never change or drop an entry",
+  "conventions": {
+    "received_power_dbm": "S = snr_db + N0 + 34, with N0 the receiver's recorded noise density in dBm/Hz for that band and cycle, and 34 dB = 10 log10(2500 Hz). S is on that receiver's own noise calibration: it is not an absolute power",
+    "error_sign": "predicted minus measured",
+    "unknown_trials": "excluded from every population, counted by reason",
+    "crowding": "averaged over its training-period distribution for that receiver, band and hour; pooled by band and hour for a held-out receiver, each use counted",
+    "no_rows": "report not available with the reason; never score another population under the same name",
+    "labels": [
+      "fit",
+      "development",
+      "cross-source",
+      "final check"
+    ],
+    "calibration": "with the recorded N0 on both sides, the error in S equals the error in SNR given that noise. For a held-out receiver it includes its unknown calibration offset, covered by the default station effect's uncertainty, reported as such, and never estimated from its scored rows",
+    "censored_noise": "a cycle whose N0 is at the receiver's noise floor (step 14's censoring flag) has no exact S: it is left out of the power metrics and counted. It stays in heard_brier_skill, with N0 treated as the model's likelihood treats it",
+    "given_decoded": "the distribution conditional on a decode under the reviewed observation model. It is a hard truncation at the decode threshold only where DC2's assumptions held when tested. Order: average the joint density of S and a decode over crowding, station effects and parameter draws; divide by P(decoded) averaged over the same; never average quantities already conditioned draw by draw"
+  },
+  "populations": {
+    "qualified_trials": {
+      "rows": "Tier A trials in the scored period, state decoded or not_decoded, receiver passing DC4, transmitter passing DC5, neither station flagged directional by DC6, not a groundwave witness's reception of the transmitter it vouches for, control points passing DC7 where the run excludes spread paths",
+      "stations": "all; also reported apart: neither end held out, one end, both ends"
+    },
+    "decoded_both_ends_out": {
+      "rows": "qualified_trials with state decoded, a transmit power, and a noise value for the cycle that is not censored",
+      "stations": "transmitter group and receiver group both held out of fitting, both with a 6-character locator, neither quarantined"
+    },
+    "decoded_all": {
+      "rows": "qualified_trials with state decoded, a transmit power, and a noise value for the cycle that is not censored",
+      "stations": "all",
+      "use": "fit diagnostics only"
+    }
+  },
+  "primary": [
+    {
+      "id": "heard_brier_skill",
+      "question": "Is the signal decoded?",
+      "population": "qualified_trials",
+      "prediction": "P(decoded | path, time, transmit power, receiver noise in that cycle), with the failure terms included, averaged over crowding, station effects and parameter draws",
+      "outcome": "1 decoded, 0 not_decoded",
+      "score": "within each stratum, 1 - Brier(model) / Brier(reference); the headline is the mean over strata weighted by their trial counts",
+      "reference": "climatology of the decode rate, training rows only, known-path cells or pooled cells for unseen paths, fallbacks counted",
+      "reported_with": [
+        "Brier score",
+        "reliability",
+        "resolution",
+        "uncertainty",
+        "within-bin remainder",
+        "reliability diagram with counts",
+        "the pooled ratio over all rows, labelled pooled, never the headline"
+      ],
+      "bins": 10,
+      "better": "higher; reliability lower",
+      "code": [
+        "metrics.brier",
+        "metrics.brier_decomposition",
+        "metrics.reliability_diagram",
+        "metrics.skill",
+        "baselines.Climatology",
+        "strata.skill_by_stratum"
+      ],
+      "strata": {
+        "by": [
+          "band",
+          "distance bin (DC3)"
+        ],
+        "minimum_rows": 30,
+        "left_out": "the groundwave bin (the first of each band's DC3 edges), reported apart; strata below the minimum or with a reference loss of 0, their rows counted"
+      }
+    },
+    {
+      "id": "power_bias_rmse",
+      "question": "How strong, given that it was decoded?",
+      "population": "decoded_both_ends_out",
+      "prediction": "E[S | decoded, path, time, transmit power, receiver noise in that cycle]; station effects at the stated default",
+      "outcome": "measured S, dBm",
+      "score": "bias = mean(error), rmse = sqrt(mean(error^2)), dB",
+      "reference": {
+        "name": "decoded-population benchmark: climatology of path loss given decode",
+        "built_from": "path losses of decoded training rows, pooled cells",
+        "transform": "S = P_TX - loss, so the quantile order reverses: S at level q is P_TX minus the loss at level 1 - q",
+        "limit": "its decodes were made at other powers and noise levels, so it is not conditional on a decode at the scored row's. Always reported under this name, and never the basis of a skill claim",
+        "skill_claim": "needs a training-only reference that corrects for how its decodes were selected and applies the reviewed observation model at the scored row. It is added as a new version of this file before the skill criteria are committed. Until then strength has no skill claim"
+      },
+      "reported_with": [
+        "1 - rmse(model) / rmse(benchmark), named relative to the benchmark, not skill",
+        "standard deviation (n - 1)",
+        "rows",
+        "transmitter groups",
+        "receiver groups"
+      ],
+      "better": "bias nearer 0; rmse lower",
+      "code": [
+        "metrics.db_error",
+        "baselines.Climatology"
+      ]
+    },
+    {
+      "id": "power_distribution",
+      "question": "Is the stated uncertainty honest?",
+      "population": "decoded_both_ends_out",
+      "prediction": "the full predictive distribution of S given decoded, parameter and station-effect uncertainty included",
+      "outcome": "measured S, dBm",
+      "score": "CRPS from quantiles at (k - 0.5)/20, k = 1..20, for model and reference alike; coverage = share of outcomes within the closed interval from the 10 % to the 90 % quantile, those two computed directly",
+      "nominal_coverage": 0.8,
+      "reference": "for CRPS, power_bias_rmse's benchmark as a distribution, with the same limit; for coverage, the nominal value",
+      "not_allowed": "the closed-form normal CRPS: the distribution given decoded is not normal",
+      "better": "CRPS lower; coverage nearer 0.8",
+      "code": [
+        "metrics.crps_quantiles",
+        "metrics.coverage",
+        "baselines.Climatology"
+      ]
+    }
+  ],
+  "uncertainty": {
+    "method": "multi-way Poisson block bootstrap over weather episodes, transmitter groups, receiver groups and paths; the same weights for both models in a difference",
+    "episode_days": 5,
+    "minimum_levels_per_factor": 10,
+    "replicates": 1000,
+    "level": 0.95,
+    "too_few_levels": "no interval is given, and the report says so",
+    "code": [
+      "bootstrap.interval",
+      "bootstrap.paired_difference"
+    ],
+    "statistic_in_each_replicate": {
+      "every statistic": "recomputed from the rows under that replicate's weights, the same weights for every model compared",
+      "heard_brier_skill": "the stratified headline, from weighted stratum losses; strata fixed beforehand",
+      "reliability": "no interval on the reliability term: it cannot be negative, and the bootstrap is not valid for it at perfect calibration. Instead each probability bin's signed error, observed frequency minus mean forecast, from weighted sums, with intervals at a joint level of 0.95 over the bins used (Bonferroni)",
+      "bias": "weighted mean error, signed, for each model. No interval is given for a difference of absolute biases: the bootstrap is not valid for it near zero",
+      "rmse": "square root of the weighted mean squared error; two models by rmse(a) - rmse(b), each root taken inside the replicate",
+      "crps, coverage": "weighted mean; two models by the difference"
+    },
+    "code_covers": "weighted means and their differences and ratios only: signed bias, CRPS, coverage and the pooled ratio"
+  },
+  "independent_check": {
+    "rule": "every headline figure is recomputed over every scored row, its strata and weights included, by a second implementation that shares no code with the first; a disagreement beyond 1e-9 relative stops the report",
+    "also": "metrics_check, plain Python, on a recorded sample of the rows",
+    "code": [
+      "metrics_check.brier",
+      "metrics_check.brier_terms",
+      "metrics_check.db_error",
+      "metrics_check.crps_quantiles",
+      "metrics_check.coverage"
+    ]
+  },
+  "first_run": {
+    "why": "exploratory: no row held out within the band-month, no development extract built",
+    "heard_brier_skill": {
+      "population": "qualified_trials",
+      "label": "fit"
+    },
+    "power_bias_rmse": {
+      "primary": "not available: no station is held out",
+      "diagnostic": {
+        "population": "decoded_all",
+        "label": "fit"
+      }
+    },
+    "power_distribution": {
+      "primary": "not available: no station is held out",
+      "diagnostic": {
+        "population": "decoded_all",
+        "label": "fit"
+      }
+    },
+    "intervals": "not estimable: a month holds at most 7 five-day episodes and 10 are required. The figures are given with the count of episodes, stations and paths",
+    "reference": "the climatology and the benchmark are fitted on the same rows, so every figure relative to them is fit too",
+    "regimes": "all of workflow 11.9 that one band-month contains, except land and ocean, which need a land mask"
+  },
+  "code_needed": {
+    "before the first run (step 18)": [
+      "the second implementation over every scored row"
+    ],
+    "before the first development scoring": [
+      "the bootstrap of the stratified skill, the signed error of each probability bin, and rmse"
+    ],
+    "before the skill criteria are committed": [
+      "the selection-corrected reference for strength"
+    ]
+  },
+  "climatology": {
+    "used_by": "heard_brier_skill as reference; power_bias_rmse and power_distribution as benchmark",
+    "cells_known_path": [
+      [
+        "path",
+        "band",
+        "lst",
+        "month",
+        "sfi_band"
+      ],
+      [
+        "path",
+        "band",
+        "lst",
+        "season",
+        "sfi_band"
+      ],
+      [
+        "dist_bin",
+        "band",
+        "lst",
+        "season",
+        "gmlat_zone",
+        "sfi_band"
+      ],
+      [
+        "band",
+        "lst"
+      ],
+      [
+        "band"
+      ]
+    ],
+    "cells_unseen_path": [
+      [
+        "dist_bin",
+        "band",
+        "lst",
+        "season",
+        "gmlat_zone",
+        "sfi_band"
+      ],
+      [
+        "band",
+        "lst"
+      ],
+      [
+        "band"
+      ]
+    ],
+    "keys": {
+      "path": "transmitter square to receiver square, 4 characters, in that direction",
+      "dist_bin": "strata.distance_bin",
+      "lst": "local solar time at the path midpoint, whole hours 0 to 23",
+      "month": "calendar month, UTC",
+      "season": "baselines.season",
+      "gmlat_zone": "strata.magnetic_zone, the highest zone over the control points",
+      "sfi_band": "baselines.sfi_band, of the daily SFI"
+    },
+    "minimum_rows": 30,
+    "fallback": "the first cell in the chain with the minimum; the level used is counted. A row no cell answers is left out for model and reference alike, and counted",
+    "fitted_on": "training rows only, before any scoring, frozen with the run"
+  }
+}
