@@ -28,7 +28,7 @@ BANDS = {b: R.BANDS[b] for b in R.DECIDING}
 KM, TRIALS, DAYS, SHARE, SNR, SPAN = 100, 300, 10, 0.95, (-15, 0), 6.0
 APART, SAME_NOISE, STEADY, PAIRS = 1800, 1.0, 1.0, 50
 NEAR = (-1.2, -0.8)
-CONDITIONS = ("within 100 km", "300 trials on 10 days", "95 % decoded", "median SNR -15 to 0 dB", "noise spans 6 dB", "steady by day and by night")
+CONDITIONS = ("within 100 km", "300 trials on 10 days", "95 % decoded", "median SNR -15 to 0 dB", "steady by day and by night", "noise spans 6 dB")
 KINDS = ("plain", "previous_cycle_as_instrument", "around_daily_means", "around_solar_hour_means")
 
 
@@ -42,12 +42,13 @@ def trials(db, devices):
 
 
 def levels(noise):
-    """(times, levels) of one receiver and band: main segment, on the 2-minute grid, no overload counted, two rows of a cycle averaged."""
-    n = noise[(noise["eu"] == 0) & (noise["off"] == 0) & np.isfinite(noise["rms"]) & (noise["ov"] <= 0)]
-    bad = np.unique(noise["time"][noise["ov"] > 0])                       # a cycle with an overload in either row is out
-    n = n[~np.isin(n["time"], bad)]
+    """(times, levels, overloaded times) of one receiver and band: main segment, on the 2-minute grid, two rows of a cycle averaged. A cycle with an overload
+    counted in any of its rows has no level."""
+    n = noise[(noise["eu"] == 0) & (noise["off"] == 0)]
+    over = np.unique(n["time"][n["ov"] > 0]).astype("i8")
+    n = n[np.isfinite(n["rms"]) & ~np.isin(n["time"], over)]
     t, i = np.unique(n["time"].astype("i8"), return_inverse=True)
-    return t, np.bincount(i, n["rms"].astype(float)) / np.bincount(i) if len(t) else np.zeros(0)
+    return t, np.bincount(i, n["rms"].astype(float)) / np.bincount(i) if len(t) else np.zeros(0), over
 
 
 def at(times, t, v):
@@ -59,7 +60,7 @@ def at(times, t, v):
 
 
 def steady(time, snr, noise, hour):
-    """Whether SNR holds still from one decode to the next at equal noise, by day and by night."""
+    """Whether SNR holds still from one decode to the next at equal noise, by day and by night. `noise` is nan where unknown: no pair then, and none across it."""
     day = (hour >= 6) & (hour < 18)
     pair = (np.diff(time) <= APART) & (np.abs(np.diff(noise)) <= SAME_NOISE) & (day[1:] == day[:-1])
     change = np.abs(np.diff(snr))
@@ -81,24 +82,26 @@ def slopes(time, snr, noise, before, day, hour):
     return dict(zip(KINDS, (ratio(noise, noise, snr), ratio(before[k], noise[k], snr[k]), ratio(noise, noise, snr, day), ratio(noise, noise, snr, hour))))
 
 
-def path(time, snr, t, level, lon):
+def path(time, snr, t, level, over, lon):
     """(how many of the conditions after the distance it meets, in order; its slopes when it meets all)."""
-    heard = np.isfinite(snr)
+    all_heard = np.isfinite(snr)
+    in_a_row = time[all_heard], snr[all_heard]                              # successive decodes, before anything is left out
+    k = ~np.isin(time, over)
+    time, snr, heard = time[k], snr[k], all_heard[k]
     if len(time) < TRIALS or len(np.unique(time // 86400)) < DAYS:
         return 0, None
     if heard.mean() < SHARE:
         return 1, None
-    now = at(time, t, level)
+    if not SNR[0] <= np.median(snr[heard]) <= SNR[1]:
+        return 2, None
+    if not steady(*in_a_row, at(in_a_row[0], t, level), R.solar(in_a_row[0], lon)[1]):
+        return 3, None
+    now = at(time, t, level)                                                # the noise of every trial's cycle, decoded or not
+    if np.subtract(*np.quantile(now[np.isfinite(now)], (0.95, 0.05))) < SPAN:
+        return 4, None
     use = heard & np.isfinite(now)
     time, snr, now = time[use], snr[use], now[use]
-    if not len(snr) or not SNR[0] <= np.median(snr) <= SNR[1]:
-        return 2, None
-    if np.subtract(*np.quantile(now, (0.95, 0.05))) < SPAN:
-        return 3, None
-    day, hour = R.solar(time, lon)
-    if not steady(time, snr, now, hour):
-        return 4, None
-    return 5, slopes(time, snr, now, at(time - 120, t, level), day, hour)
+    return 5, slopes(time, snr, now, at(time - 120, t, level), *R.solar(time, lon))
 
 
 def judge(interval):
@@ -117,14 +120,20 @@ def by_station(found, group, kind):
     return {g: float(np.median(v)) for g, v in sorted(out.items())}
 
 
+def shown(stations):
+    """A median for whatever there is; an interval only from 8 stations."""
+    v, i = list(stations.values()), R.median_interval(stations.values())
+    return {"stations": len(v), "median": round(float(np.median(v)), 4) if v else None, "interval": i[1:] if i else None}
+
+
 def band(rows, noise, b, group, longitude, ka9q):
     left = [[0, set()] for _ in CONDITIONS]
     found = {}
     for d in sorted(set(rows["device"][rows["band"] == b].tolist())):
-        t, level = levels(noise[(noise["device"] == d) & (noise["band"] == b)])
+        t, level, over = levels(noise[(noise["device"] == d) & (noise["band"] == b)])
         k = np.flatnonzero((rows["device"] == d) & (rows["band"] == b))
         for i in np.split(k, np.flatnonzero(np.diff(rows["path"][k])) + 1):
-            met, s = path(rows["time"][i], rows["snr"][i], t, level, longitude[d])
+            met, s = path(rows["time"][i], rows["snr"][i], t, level, over, longitude[d])
             for c in left[:met + 1]:
                 c[0] += 1
                 c[1].add(group[d])
@@ -137,8 +146,8 @@ def band(rows, noise, b, group, longitude, ka9q):
     return {"verdict": judge(main), "slope_median_and_interval": main, "stations": len(v), "receivers": len(found), "paths": sum(map(len, found.values())),
             "left_after": {n: {"paths": c[0], "stations": len(c[1])} for n, c in zip(CONDITIONS, left)},
             "station_slopes": [round(x, 4) for x in v], "stations_within_-1.2_to_-0.8": sum(NEAR[0] <= x <= NEAR[1] for x in v),
-            "shown_only": {**{k: {"stations": len(stations[k]), "median_and_interval": R.median_interval(stations[k].values())} for k in KINDS[1:]},
-                           **{f"plain_{n}": {"stations": len(s), "median_and_interval": R.median_interval(s.values())} for n, s in apart.items()}}}
+            "shown_only": {**{k: shown(stations[k]) for k in KINDS[1:]},
+                           **{f"plain_{n}": shown(s) for n, s in apart.items()}}}
 
 
 def overload_known(noise, ka9q):

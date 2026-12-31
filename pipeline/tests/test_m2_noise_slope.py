@@ -37,9 +37,10 @@ def send(n, k=-1.0, every=5, fade=0.0, level=-7.0):
 
 
 def one(n, s, read=None):
-    return N.path(*s, t, n if read is None else read, 0.0)
+    return N.path(*s, t, n if read is None else read, NONE, 0.0)
 
 
+NONE = np.zeros(0, 'i8')
 near = lambda x, v, by=.05: abs(x - v) <= by
 quiet = air()
 met, s = one(quiet, send(quiet))
@@ -49,10 +50,10 @@ met, s = one(n, send(n))
 check("3 dB of short-term noise doesn't make a true -1 path unsteady", (met, near(s["plain"], -1)), (5, True))
 met, s = one(n, send(n, k=-.2))
 check("nor does it favour one that hardly follows the noise", (met, near(s["plain"], -.2)), (5, True))
-check("a fading path is unsteady", one(quiet, send(quiet, fade=4))[0], 4)
+check("a fading path is unsteady", one(quiet, send(quiet, fade=4))[0], 3)
 T, y = send(quiet)
 night = (T % 86400 < 21600) | (T % 86400 >= 64800)
-check("fading by night alone is enough", one(quiet, (T, np.where(night, np.round(y + rng.normal(0, 4, len(y))), y)))[0], 4)
+check("fading by night alone is enough", one(quiet, (T, np.where(night, np.round(y + rng.normal(0, 4, len(y))), y)))[0], 3)
 check("too few pairs by night isn't steady", N.steady(T[~night], y[~night], N.at(T[~night], t, quiet), R.solar(T[~night], 0.0)[1]), False)
 n = air(short=1, swing=3)
 met, s = one(n, send(n), n + rng.normal(0, 1.5, len(n)))
@@ -71,14 +72,30 @@ check("a transmitter that drifts is taken out by day", (met, s["plain"] < -1.05,
 T, y = send(quiet)
 lost = lambda every: np.where(np.arange(len(y)) % every == 0, np.nan, y)
 check("each condition stops at its own place", [one(quiet, x)[0] for x in ((T[:299], y[:299]), (T[:1296], y[:1296]), (T, lost(19)), (T[1:4461], lost(20)[1:4461]), (T, y - 12), (T, y + 12))], [0, 0, 1, 5, 2, 2])
-check("a narrow range of noise", one(f := air(short=.5, swing=1), send(f))[0], 3)
-check("no noise at all", N.path(T, y, np.zeros(0, "i8"), np.zeros(0), 0.0)[0], 2)
+check("a narrow range of noise", one(f := air(short=.5, swing=1), send(f))[0], 4)
+check("no noise at all", N.path(T, y, NONE, np.zeros(0), NONE, 0.0)[0], 3)
+
+miss = np.arange(len(T)) % 10 == 0
+over = T[miss]
+gone = ~np.isin(t, over)
+check("an overloaded cycle isn't a trial, heard or not", (one(quiet, (T, np.where(miss, np.nan, y)))[0], N.path(T, np.where(miss, np.nan, y), t[gone], quiet[gone], over, 0.0)[0]), (1, 5))
+every2 = t[:720 * 10], np.round(-7 - (quiet[:720 * 10] + 140))
+half = np.arange(len(t)) % 2 == 0
+check("no pair across a decode whose noise is missing", N.path(*every2, t[half], quiet[half], NONE, 0.0)[0], 3)
+lowest = np.sort(rng.uniform(-140, -133.1, len(T)))
+worst = np.arange(len(T)) >= .951 * len(T)
+lowest[worst] = -130
+full = np.interp(t, T, lowest)
+check("the noise range is over every trial's cycle, not only those heard", (np.subtract(*np.quantile(lowest, (.95, .05))) >= 6 > np.subtract(*np.quantile(lowest[~worst], (.95, .05))),
+      N.path(T, np.where(worst, np.nan, np.round(-7 - (lowest + 137))), t, full, NONE, 0.0)[0]), (True, 5))
 
 m = np.zeros(8, R.NOISE)
 m["time"], m["rms"] = [0, 120, 120, 240, 360, 480, 600, 720], [-140, -140, -142, -140, -140, np.nan, -140, -140]
 m["ov"], m["eu"], m["off"] = [0, 0, -1, 3, 0, 0, 0, 0], [0, 0, 0, 0, 1, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 0]
-a, v = N.levels(m)
-check("overloads, the eu segment, off-grid and missing rows are out; two rows are averaged; an unread overload stays", (a.tolist(), v.tolist()), ([0, 120, 720], [-140, -141, -140]))
+m = np.append(m, m[:1])
+m[-1:]['eu'], m[-1:]['ov'] = 1, 5                                      # an overload in the other segment, same cycle
+a, v, o = N.levels(m)
+check("overloads, the eu segment, off-grid and missing rows are out; two rows are averaged; an unread overload stays", (a.tolist(), v.tolist(), o.tolist()), ([0, 120, 720], [-140, -141, -140], [240]))
 check("a cycle without noise is nan, not its neighbour", np.isnan(N.at(np.array([0, 240, 840]), a, v)).tolist(), [False, True, True])
 check("the four verdicts, and the edges are inside", [N.judge(x) for x in ((-1, -1.2, -.8), (-1, -1.21, -.8), (-.5, -.79, 0), (-1.5, -2, -1.21), (-.9, -1, -.7), None)], ["near -1", "unclear", "not near -1", "not near -1", "unclear", "too few"])
 f = {1: [{"plain": -1}, {"plain": -.8}, {"plain": float("nan")}], 2: [{"plain": -.2}], 3: [{"plain": -.6}], 4: [{"plain": float("nan")}]}
@@ -102,6 +119,8 @@ with tempfile.TemporaryDirectory() as d:
             rows += [(r, b, int(a), 6, "FN31", 23, 40.0, "decoded", "FST4W-120", 0) for a in T]                    # another mode
             rows += [(r, b, int(a), 7, "FN33", 23, 180.0, "decoded", "WSPR-2", 0) for a in T]                      # too far
             rows += [(r, b, int(a), 8, "FN31", 23, 40.0, "decoded" if i % 2 else "not_decoded", "WSPR-2", 0 if i % 2 else None) for i, a in enumerate(T)]
+            if r == 1 and b == 103:                                                                              # one more path, and it fades
+                rows += [(r, b, int(a), 9, "FN31", 23, 40.0, "decoded", "WSPR-2", v) for a, v in zip(T, y + np.round(rng.normal(0, 4, len(y))))]
     rows += [(99, 103, int(a), 5, "FN31", 23, 40.0, "decoded", "WSPR-2", 0) for a in T]                            # no station group
     db = duckdb.connect()
     db.execute("SET TimeZone = 'UTC'")
@@ -113,8 +132,8 @@ with tempfile.TemporaryDirectory() as d:
     b80, b40 = res["bands"]["80 m"], res["bands"]["40 m"]
     check("80 m: near -1, 9 stations from 10 receivers", (b80["verdict"], b80["stations"], b80["receivers"], b80["paths"], b80["stations_within_-1.2_to_-0.8"]), ("near -1", 9, 10, 10, 9))
     check("40 m: 7 stations are too few, whatever they say", (b40["verdict"], b40["stations"], b40["slope_median_and_interval"], len(b40["station_slopes"])), ("too few", 7, None, 7))
-    check("what is left after each condition", [(v["paths"], v["stations"]) for v in b80["left_after"].values()], [(20, 9), (20, 9)] + [(10, 9)] * 4)
-    check("RX888 apart, with no verdict", (b80["shown_only"]["plain_rx888"]["stations"], b80["shown_only"]["plain_other"]["stations"], "verdict" in json.dumps(b80["shown_only"])), (2, 7, False))
+    check("what is left after each condition", [(v["paths"], v["stations"]) for v in b80["left_after"].values()], [(21, 9), (21, 9), (11, 9), (11, 9), (10, 9), (10, 9)])
+    check("RX888 apart, with no verdict", ([(x["stations"], near(x["median"], -1), x["interval"]) for x in (b80["shown_only"]["plain_rx888"], b80["shown_only"]["plain_other"])], "verdict" in json.dumps(b80["shown_only"])), ([(2, True, None), (7, True, None)], False))
     check("overload: one counts on the 1st, so its first 8 days are known; the other never does", res["rx888_overload"], {"receivers": 2, "every_cycle_unknown": 1, "some_unknown": 1, "none_unknown": 0})
     check("the file is what was returned", json.loads((D / "noise_slope.json").read_text()) == json.loads(json.dumps(res)), True)
 
