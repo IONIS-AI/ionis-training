@@ -266,7 +266,8 @@ def fixed_mix(cand, heard):
     cw, hw = win(c), win(h)
     usable = (cw.sum(0) > 0).all(0)
     w = c.sum((0, 1)) * usable
-    out = {"candidates_covered": round(float(w.sum() / c.sum()), 4) if c.sum() else 0.0}
+    covered = float(w.sum() / c.sum()) if c.sum() else 0.0
+    out = {"candidates_covered": round(covered, 4)}
 
     def curve(cc, hh):                       # a cell empty in one hour or draw gives its weight to the others there
         ww = w * (cc > 0)
@@ -274,7 +275,7 @@ def fixed_mix(cand, heard):
 
     out["by_hour_pct"] = [round(100 * float(x), 3) for x in curve(c.sum(0), h.sum(0))]
     out["same_cells_unmixed"] = trough(c[..., usable].sum(-1), h[..., usable].sum(-1), BY_UTC)
-    if out["candidates_covered"] < COVERED or out["same_cells_unmixed"]["class"] == "too few":
+    if covered < COVERED or out["same_cells_unmixed"]["class"] == "too few":
         return {**out, "class": "too few"}
     pick = np.random.default_rng(SEED).integers(0, len(c), (DRAWS, len(c)))
     return {**out, **_classify(curve(cw.sum(0), hw.sum(0)), np.stack([curve(cw[p].sum(0), hw[p].sum(0)) for p in pick]))}

@@ -211,6 +211,11 @@ for x in (c, h):
     x[:, 9:11, :, 3:, :] = 0                             # and none in the morning window
 got = M.judge(c, h, 10)
 check("cells empty in a window: not settled, never removed", (got["fixed_mix"]["candidates_covered"] < .95, got["fixed_mix"]["class"], got["verdict"] == "removed by geometry and composition"), (True, "too few", False))
+c, h = (np.zeros((31, 24, 24, 6, 4), "i8") for _ in range(2))
+for u in range(24):
+    c[:, u, u, 1, 0], h[:, u, u, 1, 0] = 94996, 9500
+    c[:, u, u, 3, 0] = 0 if u == 12 or u == 13 else 5004 * 24 // 22
+check("94.996 % covered isn't rounded up to enough", (M.fixed_mix(c, h)["candidates_covered"], M.fixed_mix(c, h)["class"]), (0.95, "too few"))
 c, h = cube(lambda u: (.3, .35, .35), lambda u: (.02, .12, .12))
 check("a small sample is too few for the fixed mix too", M.fixed_mix(c // 3000, h // 3000)["class"], "too few")
 c, h = cube(mix, lambda u: (.02, .08, .12) if 11 <= u < 13 else (.02, .12, .12))
