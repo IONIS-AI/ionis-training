@@ -19,9 +19,10 @@ incomplete (`coverage_unknown`) are left out whole.
   study: 12-14, 9-11 and 15-17 h.
 - depth = midday's rate / the lower shoulder's. With a 95 % interval from resampling days: a **trough** if the interval lies below 0.95, **none**
   if above, else **unclear**. Fewer than 1,000 candidates or 30 heard in any of the three windows: **too few**.
-- The *fixed mix* is the UTC curve every hour would have with the month's own average mix of distance bins and corridors: composition removed.
-- On 10 m the trough is **removed by geometry and composition** if the UTC curve has one, the fixed mix has none, and neither 2,000-4,000
-  nor 4,000-8,000 km has one by solar time. Any "unclear" or "too few" among these: **not settled**. Otherwise: **not removed**.
+- The *fixed mix* is the UTC curve every window would have with the month's own average mix of distance bins and corridors: composition removed.
+  It uses the cells with candidates in all three windows. They must hold 95 % of all candidates, or it is **too few**, as with the minimums above.
+- On 10 m, if the UTC curve has a trough, and still has one over the fixed mix's cells: **not removed** if the fixed mix, 2,000-4,000 km or
+  4,000-8,000 km (these two by solar time) has one; **removed by geometry and composition** if all three have none; otherwise **not settled**.
 - 80 m is judged by what its plan expects: a midday trough at 100-500 and 500-1,500 km, none in groundwave.
 - January 2025 is the result. January 2026 is a comparison that sets nothing, and its figures won't equal the study's: sealed stations and
   paths are gone and the archive has been corrected since.
@@ -62,7 +63,7 @@ CORRIDORS = ("EU-internal", "EU-NA", "NA-internal", "other")
 LABELS = {10: ("0-150", "150-1,000", "1,000-2,000", "2,000-4,000", "4,000-8,000", "over 8,000"),
           80: ("0-100", "100-500", "500-1,500", "1,500-3,500", "over 3,500")}
 SOLAR, BY_UTC = ((8, 9), (11, 12), (14, 15)), ((9, 10), (12, 13), (15, 16))      # shoulder, midday, shoulder
-LIMIT, MIN_CANDIDATES, MIN_HEARD, DRAWS, SEED = 0.95, 1000, 30, 2000, 28
+LIMIT, MIN_CANDIDATES, MIN_HEARD, DRAWS, SEED, COVERED = 0.95, 1000, 30, 2000, 28, 0.95
 
 
 # ---- reading: unfiltered rows stay in this process's memory ----
@@ -259,19 +260,24 @@ def _classify(rate, draws):
 
 
 def fixed_mix(cand, heard):
-    """The UTC curve with every hour given the month's average mix of bins and corridors, its class, and the share of
-    candidates in the cells it can use (those with candidates in every hour)."""
+    """The UTC windows with every one given the month's average mix of bins and corridors, their class, and the same cells' class unmixed."""
     c, h = (x.sum(2).reshape(len(x), 24, -1).astype(float) for x in (cand, heard))      # day, hour, cell
-    usable = (c.sum(0) > 0).all(0)
-    w = c.sum((0, 1)) * usable
-    curve = lambda cc, hh: (hh / np.maximum(cc, 1) * w).sum(-1) / w.sum()
-    # a window's rate is taken cell by cell over its hours, then mixed
-    win = lambda x: np.stack([x[:, list(v)].sum(1) for v in BY_UTC], 1)
+    win = lambda x: np.stack([x[:, list(v)].sum(1) for v in BY_UTC], 1)                  # day, window, cell
     cw, hw = win(c), win(h)
+    usable = (cw.sum(0) > 0).all(0)
+    w = c.sum((0, 1)) * usable
+    out = {"candidates_covered": round(float(w.sum() / c.sum()), 4) if c.sum() else 0.0}
+
+    def curve(cc, hh):                       # a cell empty in one hour or draw gives its weight to the others there
+        ww = w * (cc > 0)
+        return (hh / np.maximum(cc, 1) * ww).sum(-1) / np.maximum(ww.sum(-1), 1e-12)
+
+    out["by_hour_pct"] = [round(100 * float(x), 3) for x in curve(c.sum(0), h.sum(0))]
+    out["same_cells_unmixed"] = trough(c[..., usable].sum(-1), h[..., usable].sum(-1), BY_UTC)
+    if out["candidates_covered"] < COVERED or out["same_cells_unmixed"]["class"] == "too few":
+        return {**out, "class": "too few"}
     pick = np.random.default_rng(SEED).integers(0, len(c), (DRAWS, len(c)))
-    draws = np.stack([curve(cw[p].sum(0), hw[p].sum(0)) for p in pick])
-    return {**_classify(curve(cw.sum(0), hw.sum(0)), draws), "candidates_covered": round(float(w.sum() / c.sum()), 4),
-            "by_hour_pct": [round(100 * float(x), 3) for x in curve(c.sum(0), h.sum(0))]}
+    return {**out, **_classify(curve(cw.sum(0), hw.sum(0)), np.stack([curve(cw[p].sum(0), hw[p].sum(0)) for p in pick]))}
 
 
 def judge(cand, heard, band):
@@ -288,9 +294,10 @@ def judge(cand, heard, band):
             out["by_solar"][f"{label} km, {corridor}"] = {**trough(x, y, SOLAR), "by_hour_pct": pct(y.sum(0), x.sum(0)), "by_hour_candidates": x.sum(0).tolist()}
     cls = lambda k: out["by_solar"][f"{k} km, all"]["class"]
     if band == 10:
-        start, rest = out["by_utc"]["class"], [out["fixed_mix"]["class"], cls("2,000-4,000"), cls("4,000-8,000")]
-        out["verdict"] = ("no trough to begin with" if start == "none" else "not settled" if start != "trough"
-                          else "not removed" if "trough" in rest else "removed by geometry and composition" if set(rest) == {"none"} else "not settled")
+        start, same = out["by_utc"]["class"], out["fixed_mix"]["same_cells_unmixed"]["class"]
+        rest = {out["fixed_mix"]["class"], cls("2,000-4,000"), cls("4,000-8,000")}
+        out["verdict"] = ("no trough to begin with" if start == "none" else "not settled" if not start == same == "trough"
+                          else "not removed" if "trough" in rest else "removed by geometry and composition" if rest == {"none"} else "not settled")
     else:
         seen = {"0-100": cls("0-100"), "100-500": cls("100-500"), "500-1,500": cls("500-1,500")}
         out["verdict"] = "as the plan expects" if seen == {"0-100": "none", "100-500": "trough", "500-1,500": "trough"} else f"not as the plan expects: {seen}"

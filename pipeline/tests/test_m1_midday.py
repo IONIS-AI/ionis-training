@@ -200,5 +200,23 @@ check("a trough within the long bins is not", M.judge(*cube(mix, lambda u: (.02,
 check("no trough to begin with", M.judge(*cube(lambda u: (.3, .35, .35), lambda u: (.02, .12, .12)), 10)["verdict"], "no trough to begin with")
 check("a trough and no 4,000-8,000 km paths is not settled", M.judge(*cube(lambda u: (.8, .2, 0) if noonish(u) else (.3, .7, 0), lambda u: (.02, .12, .12)), 10)["verdict"], "not settled")
 
+# the fixed mix: cells missing outside the windows still count, cells missing inside them settle nothing, small samples neither
+long_dip = lambda u: (.02, .08, .08) if 12 <= u < 14 else (.02, .12, .12)
+c, h = cube(lambda u: (.02, .49, .49), long_dip)
+for x in (c, h):
+    x[:, 0, 0, 3:, :] = 0                                # no long-path candidates at 00 UTC
+got = M.judge(c, h, 10)
+check("cells empty at midnight only are kept", (got["fixed_mix"]["candidates_covered"], got["fixed_mix"]["class"], got["verdict"]), (1.0, "trough", "not removed"))
+for x in (c, h):
+    x[:, 9:11, :, 3:, :] = 0                             # and none in the morning window
+got = M.judge(c, h, 10)
+check("cells empty in a window: not settled, never removed", (got["fixed_mix"]["candidates_covered"] < .95, got["fixed_mix"]["class"], got["verdict"] == "removed by geometry and composition"), (True, "too few", False))
+c, h = cube(lambda u: (.3, .35, .35), lambda u: (.02, .12, .12))
+check("a small sample is too few for the fixed mix too", M.fixed_mix(c // 3000, h // 3000)["class"], "too few")
+c, h = cube(mix, lambda u: (.02, .08, .12) if 11 <= u < 13 else (.02, .12, .12))
+c[..., 4, :], h[..., 4, :] = c[..., 4, :] // 2000, 0
+check("a proven trough at 2,000-4,000 km is not removed, whatever 4,000-8,000 km lacks",
+      (M.judge(c, h, 10)["by_solar"]["4,000-8,000 km, all"]["class"], M.judge(c, h, 10)["verdict"]), ("too few", "not removed"))
+
 print(f"\n{len(failures)} failures" if failures else "\nall pass")
 sys.exit(1 if failures else 0)
