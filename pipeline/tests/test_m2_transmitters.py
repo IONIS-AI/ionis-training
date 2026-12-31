@@ -81,6 +81,35 @@ check("a query starts at minute 4 or 26, and waits in between", [wait(m) for m i
 check("the hard end ends the wait", wait(10, type("Late", (Run,), {"end": dt.datetime(2026, 1, 1, 0, 20, tzinfo=dt.timezone.utc)})), "stopped")
 check("so does the stop file", wait(10, type("Stop", (Run,), {"stop_file": Path(__file__)})), "stopped")
 
+
+
+class Server(Run):
+    def __init__(self, slow):
+        self.slow, self.did = slow, []
+
+    def before(self, what, out):
+        self.did.append(("look", clock[0].minute))
+        clock[0] += dt.timedelta(seconds=self.slow.pop(0))
+
+    def query(self, sql, parameters=None, settings=None):
+        self.did.append((sql, clock[0].minute))
+        return type("Rows", (), {"result_rows": [1]})
+
+
+def asked(slow):
+    clock[0] = dt.datetime(2026, 1, 1, 0, 4, 59, tzinfo=dt.timezone.utc)
+    real, T.window = T.window, lambda c: real(c, lambda: clock[0], lambda s: clock.__setitem__(0, clock[0] + dt.timedelta(seconds=s)))
+    try:
+        s = Server(slow)
+        T.ask(s, "x", ".", "SQL", now=lambda: clock[0])
+        return s.did
+    finally:
+        T.window = real
+
+
+check("a look that runs into the closed minutes is made again after them", asked([5, 0]), [("look", 4), ("look", 26), ("SQL", 26)])
+check("a quick look goes straight on", asked([0]), [("look", 4), ("SQL", 4)])
+
 # ---- the feed ----
 h0 = int(dt.datetime(2025, 10, 1, tzinfo=dt.timezone.utc).timestamp())
 f = T.feed([(h0 + 3600 * i, 100 if i != 5 else 49) for i in range(744) if i != 7])
@@ -149,7 +178,7 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
         spec = D / "sealed.json"
         splits.write_spec(str(spec), {"name": "sealed", "stations": [groups[6]], "paths": [splits.path_block("JO01", "JO01")], "time": None, "time_blocks": [], "purge": [],
                                       "meta": {"seed": 28, "code_commit": "test", "inputs": {"x": "y"}, "created": "2026-01-01T00:00:00+00:00", "constants": splits.constants_checksum()}})
-        T.window = R.clear = lambda *a: None                                     # the hour's window is tested with receivers.py
+        T.window, T.shut = lambda *a: None, lambda m: False                                     # the hour's window is tested with receivers.py
         q = guard.Guard(clickhouse_connect.get_client(host="127.0.0.1", port=port), "m2tx-test", dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10), T.LIMITS, D / "STOP", memory_floor=0)
         T.look(q, spec, D / "out")
         q.close()

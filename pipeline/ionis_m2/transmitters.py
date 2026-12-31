@@ -135,16 +135,31 @@ def feed(rows):
 
 def window(client, now=lambda: dt.datetime.now(dt.timezone.utc), sleep=time.sleep):
     """Wait while a query of the longest allowed time could run into minutes 15 to 25 of the hour. The stop file and the hard end still end the run."""
-    while 5 <= now().minute <= 25:
+    while shut(now().minute):
         if client.stop_file.exists() or now() >= client.end:
             raise Refused("stopped while waiting for the hour's window")
         sleep(5)
 
 
-def ask(client, what, out, sql, **settings):
-    client.before(what, out)
-    window(client)
-    return client.query(sql, settings=settings).result_rows
+def shut(minute):
+    return 5 <= minute <= 25
+
+
+def ask(client, what, out, sql, parameters=None, now=lambda: dt.datetime.now(dt.timezone.utc), **settings):
+    """One query: inside the hour's window, with memory and disk looked at just before. If the look itself ran into the closed minutes, wait and look again."""
+    while True:
+        window(client)
+        client.before(what, out)
+        if not shut(now().minute):
+            return client.query(sql, parameters=parameters, settings=settings).result_rows
+
+
+def registry(client, out):
+    """({site: group}, {site: callsign}) of registry version 2, for the sealed list."""
+    from ionis_eval import grouping
+    from ionis_extract import sealed_coverage
+    sites = [dict(zip(("site_id", "callsign", "square", "locators", "status"), (int(r[0]), r[1], r[2], list(r[3] or []), r[4]))) for r in ask(client, "the registry", out, sealed_coverage.SITES, {"version": 2})]
+    return grouping.build_groups(sites)["group"], {s["site_id"]: s["callsign"] for s in sites}
 
 
 def look(client, spec, out):
@@ -155,8 +170,7 @@ def look(client, spec, out):
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         guard.required(client)
         out.mkdir(mode=0o700)
-        window(client)
-        _, group, calls, _ = R.registry(client, out)
+        group, calls = registry(client, out)
         s = exclusion.Sealed(str(spec), group, calls, 28)
         R.forget(spec)
         print("registry read; sealed copy deleted", flush=True)
@@ -176,7 +190,8 @@ def look(client, spec, out):
         print("transmitters that could have a witness, at most:", report["both_sources"]["at_most"], flush=True)
     finally:
         if not done:
-            (out / "pairs.json").unlink(missing_ok=True)
+            for f in ("pairs.json", "look.json"):
+                (out / f).unlink(missing_ok=True)
         R.forget(spec)
 
 
