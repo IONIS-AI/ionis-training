@@ -1,13 +1,17 @@
-"""Step 10's first look: could any transmitter have a groundwave witness at all? October 2025, before locations are read.
+"""Step 10's first look: could any transmitter have a groundwave witness at all? October 2025, before the month's fine locations are read.
 
 A pair that passes the plan's 98 % rule has a minute of the hour that is in one half's pattern (90 % or more of its hours) and averages 98 % or more in the other half, so
 that minute was decoded in 698 or more of the month's 744 hours. This look keeps every transmitter, receiver, band and even minute with 670 hours (90 %) or more, so it can't lose
-a pair that would pass. What it gives is **an upper bound, never a count of transmitters that pass**; empty means the count is zero.
+a pair that would pass. What it gives is **an upper bound, never a count of transmitters that pass**; empty means the count is zero, and a run that fails means nothing.
 
-- One query a source, each source on its own: a witness is one receiver in one source. Inside it, a transmitter, band and minute that nobody decoded in 670 hours is set aside first, which is only a
-  saving: no pair of it could reach 670. That inner count sees every row, sealed ones too, and decides nothing the pair's own count doesn't.
-- **Sealed stations and paths** go as the lines arrive, each line being one pair, before anything is added up.
-- Then a station's own receivers go, and pairs whose squares can't be within 50 km.
+- One query a source, each source on its own: a witness is one receiver at one place in one source, so a line is one transmitter and square, receiver and square, band and minute. Inside the
+  query, a minute in which nobody decoded the transmitter for enough hours is set aside first, which is only a saving: no line of it could reach the number. That inner count sees every row,
+  sealed ones too, and decides nothing a line's own count doesn't.
+- **WSPRnet needs 598 hours, not 670:** on 29 to 31 October 2025 wspr.live gave the transmitter's square as the receiver's (wspr.silver RULE-12), so up to 72 hours of a line can carry another square.
+- **Sealed stations and paths** go as the lines arrive, before anything is added up.
+- A line whose names can't be read can't be checked against the sealed list. It isn't kept, but it is counted, and the bound includes it.
+- Then a station's own receivers go, and lines whose squares can't be within 50 km. WSPRnet's placeholder names (N0CALL and the like, RULE-15) aren't a station and are never read.
+- The registry's locators are read once, only to group names for the sealed list, as in every step.
 - Beside it: WSPR-2 rows in each hour of the month in each source, as a count of the feed, sealed rows included. An hour with none, or under half the usual, is listed.
 
 Names stay in the private folder (`pairs.json`); `look.json` holds counts only.
@@ -15,12 +19,12 @@ Names stay in the private folder (`pairs.json`); `look.json` holds counts only.
     python -m ionis_m2.transmitters look OUT --sealed SPEC --host HOST --end TIME
 """
 
-import collections
 import datetime as dt
 import json
 import math
 import resource
 import statistics
+import time
 from pathlib import Path
 
 from ionis_extract import guard
@@ -30,13 +34,14 @@ from .receivers import Refused
 
 FIRST, LAST = dt.date(2025, 10, 1), dt.date(2025, 11, 1)          # the day after the last
 HOURS = 744
-AT_LEAST = 670
 FAR_KM = 50
 LIMITS = {"max_execution_time": 600, "max_memory_usage": 8_000_000_000, "max_threads": 8, "max_bytes_before_external_group_by": 2_000_000_000,
-          "max_bytes_before_external_sort": 2_000_000_000, "max_result_rows": 1_000_000}
-SOURCES = {        # table, time, the receiver's name, its second name, its square, what may be a receiver
-    "wspr.silver": ("timestamp", "rx_call", "''", "if(rx_grid_from_tx, '', toString(rx_grid))", "NOT placeholder_receiver AND NOT receiver_multi_field"),
-    "wspr.wsprdaemon_silver": ("time", "rx_sign", "rx_id", "toString(rx_grid)", "1"),
+          "max_bytes_before_external_sort": 2_000_000_000}
+LINES = {"max_result_rows": 1_000_000}                            # the lines a source may return; the registry's 3.8 million sites are read under LIMITS alone
+LONGEST = dt.timedelta(hours=1)
+SOURCES = {        # table: time, the receiver's name, its second name, what may be a receiver, the hours a line needs
+    "wspr.silver": ("timestamp", "rx_call", "''", "NOT placeholder_receiver", 670 - 72),
+    "wspr.wsprdaemon_silver": ("time", "rx_sign", "rx_id", "1", 670),
 }
 
 
@@ -50,13 +55,13 @@ def _hours(t):
     return "(" + " + ".join(f"bitCount(groupBitOr(if(intDiv({h}, 64) = {w}, bitShiftLeft(toUInt64(1), {h} % 64), toUInt64(0))))" for w in range(math.ceil(HOURS / 64))) + ")"
 
 
-def pairs_sql(table, at_least=AT_LEAST):
-    t, rx, rx2, square, who = SOURCES[table]
+def pairs_sql(table):
+    t, rx, rx2, who, need = SOURCES[table]
     key = f"toString(tx_call) AS tx, band, toMinute({t}, 'UTC') AS minute"
-    return (f"WITH heard AS (SELECT {key} FROM {table} WHERE {_where(t)} AND {who} GROUP BY tx, band, minute HAVING {_hours(t)} >= {at_least})"
-            f" SELECT {key}, toString({rx}) AS rx, toString({rx2}) AS rx2, {_hours(t)} AS hours, groupUniqArray(9)(toString(tx_grid)) AS tx_squares, groupUniqArrayIf(9)({square}, {square} != '') AS rx_squares"
+    return (f"WITH heard AS (SELECT {key} FROM {table} WHERE {_where(t)} AND {who} GROUP BY tx, band, minute HAVING {_hours(t)} >= {need})"
+            f" SELECT {key}, toString({rx}) AS rx, toString({rx2}) AS rx2, toString(tx_grid) AS tx_square, toString(rx_grid) AS rx_square, {_hours(t)} AS hours"
             f" FROM {table} WHERE {_where(t)} AND {who} AND (toString(tx_call), band, toMinute({t}, 'UTC')) IN (SELECT tx, band, minute FROM heard)"
-            f" GROUP BY tx, band, minute, rx, rx2 HAVING hours >= {at_least}")
+            f" GROUP BY tx, band, minute, rx, rx2, tx_square, rx_square HAVING hours >= {need}")
 
 
 def feed_sql(table):
@@ -80,38 +85,40 @@ def base(call):
 
 
 def screen(lines, sealed):
-    """(lines that may be a witness, counts of what went, in the order it went)."""
+    """(lines that may be a witness, counts of what went, in the order it went, the lines that can't be checked as (transmitter's number, band))."""
     from ionis_extract.exclusion import block_code
-    from ionis_eval.splits import field_block as field
-    kept, gone = [], collections.Counter({k: 0 for k in ("returned", "sealed_station", "unreadable_name", "no_square", "sealed_path", "own_receiver", "over_50_km", "kept")})
-    for tx, band, minute, rx, rx2, hours, txs, rxs in lines:
+    from ionis_eval.splits import field_block
+    kept, unchecked, number = [], [], {}
+    gone = {k: 0 for k in ("returned", "sealed_station", "sealed_path", "own_receiver", "over_50_km", "name_cannot_be_checked", "kept")}
+    for tx, band, minute, rx, rx2, a, b, hours in lines:
         gone["returned"] += 1
         if sealed.call(tx) or sealed.call(rx):
-            gone["sealed_station"] += 1
-        elif not (R._CALL.fullmatch(tx.encode()) and R._CALL.fullmatch(rx.encode())):
-            gone["unreadable_name"] += 1
-        elif not txs or not rxs or len(txs) == 9 or len(rxs) == 9:                       # nine or more squares in a month: not a fixed station, and the list may be cut
-            gone["no_square"] += 1
-        elif any(block_code(field(a), field(b)) in sealed.blocks for a in txs for b in rxs):
-            gone["sealed_path"] += 1
+            why = "sealed_station"
+        elif block_code(field_block(a), field_block(b)) in sealed.blocks:
+            why = "sealed_path"
         elif base(tx) == base(rx):
-            gone["own_receiver"] += 1
-        elif min(nearest_km(a, b) for a in txs for b in rxs) > FAR_KM:
-            gone["over_50_km"] += 1
+            why = "own_receiver"
+        elif nearest_km(a, b) > FAR_KM:
+            why = "over_50_km"
+        elif not (R._CALL.fullmatch(tx.encode()) and R._CALL.fullmatch(rx.encode())):
+            why = "name_cannot_be_checked"
+            unchecked.append((number.setdefault(tx, len(number)), int(band)))
         else:
-            gone["kept"] += 1
-            kept.append({"tx": tx, "band": int(band), "minute": int(minute), "rx": rx, "rx2": rx2, "hours": int(hours), "tx_squares": sorted(txs), "rx_squares": sorted(rxs)})
-    return kept, dict(gone)
+            why = "kept"
+            kept.append({"tx": tx, "band": int(band), "minute": int(minute), "rx": rx, "rx2": rx2, "hours": int(hours), "tx_square": a, "rx_square": b})
+        gone[why] += 1
+    return kept, gone, unchecked
 
 
-def summary(kept):
-    """Counts of what is left, by band: no name."""
+def summary(kept, unchecked=()):
+    """Counts of what is left, by band: no name. Transmitters are counted by their whole name, so one station under two names counts twice: a bound may be too high, never too low."""
     by = {}
-    for b in sorted({k["band"] for k in kept}):
+    for b in sorted({k["band"] for k in kept} | {u[-1] for u in unchecked}):
         k = [x for x in kept if x["band"] == b]
-        by[b] = {"transmitters": len({base(x["tx"]) for x in k}), "pairs": len({(x["tx"], x["rx"], x["rx2"]) for x in k}), "pair_minutes": len(k),
-                 "transmitters_at_698_hours": len({base(x["tx"]) for x in k if x["hours"] >= 698})}
-    return {"transmitters": len({base(x["tx"]) for x in kept}), "by_band": by}
+        by[b] = {"transmitters": len({x["tx"] for x in k}), "pairs": len({(x["tx"], x["rx"], x["rx2"]) for x in k}), "pair_minutes": len(k),
+                 "transmitters_at_698_hours": len({x["tx"] for x in k if x["hours"] >= 698}), "transmitters_that_cannot_be_checked": len({u[:-1] for u in unchecked if u[-1] == b})}
+    named, not_checked = len({x["tx"] for x in kept}), len({u[:-1] for u in unchecked})
+    return {"at_most": named + not_checked, "transmitters": named, "transmitters_that_cannot_be_checked": not_checked, "by_band": by}
 
 
 def feed(rows):
@@ -126,35 +133,50 @@ def feed(rows):
     return {"rows": sum(every), "median_hour": usual, "none": [name(i) for i, v in enumerate(every) if not v], "under_half": [name(i) for i, v in enumerate(every) if 0 < v < usual / 2]}
 
 
+def window(client, now=lambda: dt.datetime.now(dt.timezone.utc), sleep=time.sleep):
+    """Wait while a query of the longest allowed time could run into minutes 15 to 25 of the hour. The stop file and the hard end still end the run."""
+    while 5 <= now().minute <= 25:
+        if client.stop_file.exists() or now() >= client.end:
+            raise Refused("stopped while waiting for the hour's window")
+        sleep(5)
+
+
+def ask(client, what, out, sql, **settings):
+    client.before(what, out)
+    window(client)
+    return client.query(sql, settings=settings).result_rows
+
+
 def look(client, spec, out):
-    """The reads. The sealed copy is deleted however this ends."""
+    """The reads. The sealed copy is deleted however this ends, and nothing half-made is left."""
     from ionis_extract import exclusion
+    out, done = Path(out), False
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         guard.required(client)
-        out = Path(out)
         out.mkdir(mode=0o700)
+        window(client)
         _, group, calls, _ = R.registry(client, out)
         s = exclusion.Sealed(str(spec), group, calls, 28)
         R.forget(spec)
         print("registry read; sealed copy deleted", flush=True)
-        report, kept = {"month": "2025-10", "hours_needed": AT_LEAST, "hours": HOURS, "sealed": {"spec_sha256": s.checksum, "decides_by_sha256": s.fingerprint()}, "sources": {}}, {}
+        report, kept, unchecked = {"month": "2025-10", "hours": HOURS, "sealed": {"spec_sha256": s.checksum, "decides_by_sha256": s.fingerprint()}, "sources": {}}, {}, []
         for table in SOURCES:
-            R.clear()
-            client.before(f"the feed of {table}", out)
-            f = feed(client.query(feed_sql(table)).result_rows)
+            f = feed(ask(client, f"the feed of {table}", out, feed_sql(table)))
             if not f["rows"]:
                 raise Refused(f"{table}: no row in the month")
-            R.clear()
-            client.before(f"the pairs of {table}", out)
-            kept[table], gone = screen(client.query(pairs_sql(table)).result_rows, s)
-            report["sources"][table] = {"lines": gone, **summary(kept[table]), "feed": f}
+            kept[table], gone, u = screen(ask(client, f"the lines of {table}", out, pairs_sql(table), **LINES), s)
+            unchecked += [(table, *x) for x in u]
+            report["sources"][table] = {"hours_needed": SOURCES[table][4], "lines": gone, **summary(kept[table], u), "feed": f}
             print(table, json.dumps({k: v for k, v in report["sources"][table].items() if k != "feed"}), flush=True)
-        report["both_sources"] = summary([x for k in kept.values() for x in k])
+        report["both_sources"] = summary([x for k in kept.values() for x in k], unchecked)
         (out / "pairs.json").write_text(json.dumps(kept))
         (out / "look.json").write_text(json.dumps(report, indent=1))
-        print("transmitters that could have a witness, at most:", report["both_sources"]["transmitters"], flush=True)
+        done = True
+        print("transmitters that could have a witness, at most:", report["both_sources"]["at_most"], flush=True)
     finally:
+        if not done:
+            (out / "pairs.json").unlink(missing_ok=True)
         R.forget(spec)
 
 
@@ -169,12 +191,15 @@ def main(argv=None):
     try:
         import clickhouse_connect
         c = guard.Guard(clickhouse_connect.get_client(host=a.host, port=8123, send_receive_timeout=660), "v28-step10",
-                        dt.datetime.fromisoformat(a.end), LIMITS, Path(f"{a.out}.STOP"), server_disk_floor=500 * guard.GIB, local_disk_floor=100 * guard.GIB)
+                        min(dt.datetime.fromisoformat(a.end), dt.datetime.now(dt.timezone.utc) + LONGEST), LIMITS, Path(f"{a.out}.STOP"), server_disk_floor=500 * guard.GIB, local_disk_floor=100 * guard.GIB)
         look(c, a.sealed, a.out)
     except Exception as e:
         raise SystemExit(R.told(e)) from None
     finally:
-        R.forget(a.sealed)
+        try:
+            R.forget(a.sealed)
+        except OSError as e:
+            raise SystemExit(f"THE SEALED COPY WAS NOT DELETED: {type(e).__name__}") from None
 
 
 if __name__ == "__main__":
