@@ -64,7 +64,8 @@ LIMITS = {"max_execution_time": 600, "max_memory_usage": 4_000_000_000, "max_thr
 ROW = np.dtype([("time", "<u4"), ("sign", "S64"), ("rx", "S64"), ("square", "S4"), ("band", "<i4"), ("eu", "u1"),
                 ("rms", "<f4"), ("c2", "<f4"), ("ov", "<i8"), ("off", "u1")])
 NOISE = np.dtype([("device", "<u4"), ("time", "<u4"), ("band", "<i4"), ("eu", "u1"), ("rms", "<f4"), ("c2", "<f4"), ("ov", "<i8"), ("off", "u1")])
-COLS = ("toUnixTimestamp(time), toFixedString(if(length(rx_sign) > 64, '', rx_sign), 64), toFixedString(if(length(rx_id) > 64, '', rx_id), 64), toFixedString(ifNull(toString(rx_grid), ''), 4), band,"
+# a name too long for its field arrives as one control character, which no receiver is called, so its rows are nobody's
+COLS = ("toUnixTimestamp(time), toFixedString(if(length(rx_sign) > 64, char(1), rx_sign), 64), toFixedString(if(length(rx_id) > 64, char(1), rx_id), 64), toFixedString(ifNull(toString(rx_grid), ''), 4), band,"
         " toUInt8(segment = 'eu'), toFloat32(ifNull(rms_level, nan)), toFloat32(ifNull(c2_level, nan)), ifNull(toInt64(ov), -1), toUInt8(off_grid)")
 PER_HOUR = 100                                                    # noise values a solar hour needs to have a median
 MIN_DAYS, MIN_CYCLES, PER_CLASS, FEWEST = 25, 648, 10, 8
@@ -222,6 +223,7 @@ def fetch(client, device, usable, out):
     client.before("the noise month", out)
     expected = client.query(f"SELECT count() {w}").result_rows[0][0]
     kept, total, left = [], {}, b""
+    clear()
     s = client.raw_stream(f"SELECT {COLS} {w}", fmt="RowBinary")
     try:
         while True:
@@ -344,6 +346,7 @@ def _run(client, spec, grid_path, extract, extract_sha, out):
     s = exclusion.Sealed(str(spec), group, calls, 28)
     forget(spec)
     print(f"registry: {len(sites):,} sites; sealed copy deleted", flush=True)
+    clear()
     listed = client.query("SELECT device_id, site_id, rx_sign, rx_id FROM station.device WHERE registry_version = {version:UInt32}", parameters=v).result_rows
     device = {(sign, rx, square[site]): int(d) for d, site, sign, rx in listed}
     if len(device) != len(listed) or 0 in device.values():

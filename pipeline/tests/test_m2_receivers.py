@@ -159,9 +159,23 @@ class Client:
     def raw_stream(self, sql, fmt): return io.BytesIO(self.data)
 
 
+asked = []
+R_clear, R.clear = R.clear, lambda now=None: asked.append("clear")
+
+
+class Order(Client):
+    def query(self, sql): asked.append("query"); return super().query(sql)
+    def raw_stream(self, sql, fmt): asked.append("stream"); return super().raw_stream(sql, fmt)
+
+
+R.fetch(Order(r.tobytes(), 6), device, {1}, D)
+check("the hour is looked at before the stream too", asked, ["clear", "query", "clear", "stream"])
+R.clear = lambda now=None: None
 check("a whole read", R.fetch(Client(r.tobytes(), 6), device, {1, 2, 4}, D)[1]["kept"], 3)
 refused("a read cut short", lambda: R.fetch(Client(r.tobytes()[:-R.ROW.itemsize], 6), device, {1}, D), "expected")
 refused("an error text at its end", lambda: R.fetch(Client(r.tobytes() + b"Code: 241", 6), device, {1}, D), "expected")
+
+R.clear = R_clear
 
 # ---- who is chosen ----
 
@@ -289,12 +303,13 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
         sq = lambda i: f"J{'O' if i <= 12 else 'N'}{(i - 1) % 12 // 10}{(i - 1) % 12 % 10}"
         site = [[2, i, name(i), sq(i), [], "verified"] for i in range(1, 25)] + [[2, 100 + i, f"T{i}TX", "FN31", [], "verified"] for i in range(1, 7)]
         c.insert("station.site", site, column_names=["registry_version", "site_id", "callsign", "square", "locators", "status"])
-        c.insert("station.device", [[2, 500 + i, i, name(i), "KA9Q_0" if i % 3 == 0 else "KIWI_0"] for i in range(1, 25)], column_names=["registry_version", "device_id", "site_id", "rx_sign", "rx_id"])
+        c.insert("station.device", [[2, 500 + i, i, name(i), "KA9Q_0" if i % 3 == 0 else "KIWI_0"] for i in range(1, 25)] + [[2, 600, 1, name(1), ""], [2, 601, 1, name(1), "Y" * 70]], column_names=["registry_version", "device_id", "site_id", "rx_sign", "rx_id"])
         c.command("INSERT INTO wspr.wsprdaemon_noise SELECT toDateTime('2025-10-05 00:00:00', 'UTC'), rx_sign, rx_id, concat(toString(s.square), 'ma') FROM station.device d JOIN station.site s USING (site_id)")
         c.command(f"INSERT INTO wspr.wsprdaemon_noise_silver SELECT toDateTime({T0} + 120 * n.number), rx_sign, rx_id, s.square, b, 'main',"
                   f" -140 + if(d.site_id <= 12, 8, 2) * cos(2 * pi() * ((n.number % 720) / 30 - 2) / 24) + (rand(1) % 100) / 100, if(n.number % 50 = 0, NULL, -141 + (rand(2) % 100) / 100),"
-                  " if(n.number % 100 = 0, NULL, 0), false FROM (SELECT * FROM station.device) d JOIN station.site s USING (site_id) CROSS JOIN numbers(31 * 720) n CROSS JOIN (SELECT arrayJoin([103, 105, 107]) AS b) bb")
+                  " if(n.number % 100 = 0, NULL, 0), false FROM (SELECT * FROM station.device WHERE device_id < 600) d JOIN station.site s USING (site_id) CROSS JOIN numbers(31 * 720) n CROSS JOIN (SELECT arrayJoin([103, 105, 107]) AS b) bb")
         c.command(f"INSERT INTO wspr.wsprdaemon_noise_silver SELECT toDateTime({T0}), repeat('X', 70), 'KIWI_0', NULL, 103, 'main', -140, -141, 0, false")
+        c.command(f"INSERT INTO wspr.wsprdaemon_noise_silver SELECT toDateTime({T0}), '{name(1)}', repeat('Y', 70), '{sq(1)}', 103, 'main', -140, -141, 0, false")
         groups = grouping.build_groups([dict(zip(("site_id", "callsign", "square", "locators", "status"), r[1:])) for r in site])["group"]
         R.clear = lambda now=None: None                 # the hour's window is tested above
 
@@ -341,7 +356,7 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
         go(good, "run")
         rep = json.loads((D / "run/reads.json").read_text())
         check("the sealed receiver is read, and dropped", (rep["receivers"]["sealed"], rep["noise"]["receiver_not_used"], rep["noise"]["kept"]), (1, 31 * 720 * 3, 23 * 31 * 720 * 3))
-        check("a name over 64 characters is dropped, not an error", rep["noise"]["unknown_receiver"], 1)
+        check("a name over 64 characters, of a site or a receiver, is nobody's", (rep["noise"]["unknown_receiver"] + rep["noise"]["no_device_for_square"], {600, 601} & set(np.load(D / "run/noise.npy")["device"].tolist())), (2, set()))
         check("the sealed copy is gone", [p.name for p in D.glob("sealed*")], [])
         check("the extract it proved is recorded", rep["extract"]["sha256"], good)
         refused_exit("select takes only that extract", ["select", str(D / "run"), "--extract", str(root), "--extract-sha256", "0" * 64], "STOPPED: not the extract")
