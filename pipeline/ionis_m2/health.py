@@ -213,6 +213,14 @@ def collect(out, root, expected, only=None):
 
 
 # ---- judging ----
+def memory(done):
+    """The process's peak so far in GiB; stops above the limit."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / PEAK_UNIT
+    if peak > MOST:
+        raise R.Refused(f"memory passed {MOST} GiB after {done} receivers")
+    return peak
+
+
 def judge(out, kept):
     out, kept = Path(out), Path(kept)
     names = [out / f"{m:%Y-%m}.parquet" for m in months()]
@@ -245,13 +253,12 @@ def judge(out, kept):
     silent = [d for d in sum((n["days"] for n in notes), []) if epoch(dt.date.fromisoformat(d)) // DAY not in seen]
     began = dt.datetime.now()
     for done, d in enumerate(devices):
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / PEAK_UNIT
+        peak = memory(done)
         if done % 50 == 0:
             print(f"{done} of {len(devices)} receivers, {(dt.datetime.now() - began).total_seconds():.0f} s, peak {peak:.1f} GiB", flush=True)
-        if peak > MOST:
-            raise R.Refused(f"memory passed {MOST} GiB after {done} receivers")
         r = {k: np.ma.filled(v, np.nan) if k in ("rms", "dt") else np.asarray(v) for k, v in db.execute(
             "SELECT band, segment, time, rms, ov, dt, h24, heard, square FROM read_parquet(?) WHERE device = ? ORDER BY band, segment, time", [files, d]).fetchnumpy().items()}
+        memory(done)
         kind = "rx888" if d in rx888 else "other" if d in october else "not_known"
         day = r["time"] // DAY
         positive = np.unique(day[r["ov"] > 0])
@@ -328,6 +335,7 @@ def judge(out, kept):
             u = state[lost, 3] == UNKNOWN
             unknown[kind]["receivers"] += 1
             unknown[kind]["every_cycle_unknown" if u.all() else "some_unknown" if u.any() else "none_unknown"] += 1
+    memory(len(devices))                                                # the last one's work too, before anything is written
     result = {"limits": __doc__.split("Limits:")[1].strip(), "extract": notes[0]["extract"], "days": [str(START), str(END - dt.timedelta(days=1))], "months_without_data": [n.stem for n, x in zip(names, notes) if not x["receiver_cycles"]], "days_without_data": silent, "part_months": {n.stem: f"{x['days'][0]} to {x['days'][-1]}" for n, x in zip(names, notes) if len(x["days"]) < 28}, "receivers": len(devices), "receivers_with_longitude_from_the_square": rough, "by_band_segment_month": count,
               "overload_by_solar_hour_pass_fail_unknown": {k: v.tolist() for k, v in sorted(hours.items())}, "overload_by_receiver": by_receiver,
               "overload_while_the_count_was_stuck": unknown, "steps_of_10_db": jumps, "floor_days_failed_by_spread_limit": floors,

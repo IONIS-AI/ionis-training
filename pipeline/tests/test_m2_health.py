@@ -223,6 +223,13 @@ with tempfile.TemporaryDirectory() as d:
     H.MOST = 0
     refused("the memory stop", lambda: H.judge(D / "g", D / "k"), "memory passed")
     H.MOST = 48
+    for f in ("health.json", "passing.json"):
+        (D / "g" / f).unlink()
+    real, calls = H.memory, []
+    H.memory = lambda done: (calls.append(done), real(done))[1] if len(calls) < 2 else (_ for _ in ()).throw(R.Refused(f"memory passed after {done}"))
+    refused("memory passed by the last receiver's own work", lambda: H.judge(D / "g", D / "k"), "memory passed after 1")
+    check("and nothing was written", [f for f in ("health.json", "passing.json") if (D / "g" / f).exists()], [])
+    H.memory = real
     H.START = first
     # one cycle whose trials disagree on the receiver's reading
     f = root / files[0]["path"]
