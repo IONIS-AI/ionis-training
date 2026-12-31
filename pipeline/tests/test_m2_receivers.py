@@ -146,6 +146,7 @@ device = {("K1AB", "KIWI_0", "FN42"): 1, ("K1AB", "KA9Q_0", "FN42"): 2, ("S1SS",
 r = rows([(0, "K1AB", "KIWI_0", "FN42"), (120, "K1AB", "KA9Q_0", "FN42"), (0, "S1SS", "KIWI_0", "FN42"), (0, "K1AB", "KIWI_0", "FN43"), (0, "K1AB", "KIWI_0", ""), (0, "N0NE", "KIWI_0", "FN42")])
 k, n = R.keep(r, device, {1, 2, 4}, T0, T1)
 check("a planted sealed receiver goes; a square makes a device", (k["device"].tolist(), n), ([1, 2, 4], {"read": 6, "kept": 3, "receiver_not_used": 1, "no_device_for_square": 1, "unknown_receiver": 1}))
+check("a name too long to carry is nobody's, even if the registry has its stand-in", R.keep(rows([(0, "K1AB", "\x01", "FN42"), (0, "\x01", "KIWI_0", "FN42")]), {("K1AB", "\x01", "FN42"): 7, ("\x01", "KIWI_0", "FN42"): 8}, {7, 8}, T0, T1)[1]["kept"], 0)
 check("the values stay with their receiver", (k["time"].tolist(), k["c2"].tolist()), ([T0, T0 + 120, T0], [-141.0] * 3))
 refused("a row outside the month", lambda: R.keep(rows([(31 * DAY, "K1AB", "KIWI_0", "FN42")]), device, {1}, T0, T1), "outside the days")
 check("one locator all month, of 6 characters", R.one_locator([("A", "1", "FN42aa"), ("A", "1", "fn42AA"), ("A", "1", ""), ("B", "1", "FN42aa"), ("B", "1", "FN42ab"), ("C", "1", "FN42"), ("A", "1", None), ("F", "1", None), ("D", "1", "FN42aa"), ("D", "1", "FN42"), ("E", "1", "FN42zz")]),

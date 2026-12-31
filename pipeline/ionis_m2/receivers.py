@@ -64,7 +64,7 @@ LIMITS = {"max_execution_time": 600, "max_memory_usage": 4_000_000_000, "max_thr
 ROW = np.dtype([("time", "<u4"), ("sign", "S64"), ("rx", "S64"), ("square", "S4"), ("band", "<i4"), ("eu", "u1"),
                 ("rms", "<f4"), ("c2", "<f4"), ("ov", "<i8"), ("off", "u1")])
 NOISE = np.dtype([("device", "<u4"), ("time", "<u4"), ("band", "<i4"), ("eu", "u1"), ("rms", "<f4"), ("c2", "<f4"), ("ov", "<i8"), ("off", "u1")])
-# a name too long for its field arrives as one control character, which no receiver is called, so its rows are nobody's
+TOO_LONG = b"\x01"                      # what a name over 64 characters arrives as: such a row is nobody's, whatever the registry holds
 COLS = ("toUnixTimestamp(time), toFixedString(if(length(rx_sign) > 64, char(1), rx_sign), 64), toFixedString(if(length(rx_id) > 64, char(1), rx_id), 64), toFixedString(ifNull(toString(rx_grid), ''), 4), band,"
         " toUInt8(segment = 'eu'), toFloat32(ifNull(rms_level, nan)), toFloat32(ifNull(c2_level, nan)), ifNull(toInt64(ov), -1), toUInt8(off_grid)")
 PER_HOUR = 100                                                    # noise values a solar hour needs to have a median
@@ -203,7 +203,7 @@ def keep(rows, device, usable, lo, hi):
     if len(rows) and not (rows["time"].min() >= lo and rows["time"].max() < hi):
         raise Refused("a row outside the days asked for")
     names, at = np.unique(rows[["sign", "rx", "square"]], return_inverse=True)
-    ids = np.array([device.get((s.decode(), r.decode(), q.decode()), 0) for s, r, q in names.tolist()], "i8")
+    ids = np.array([0 if TOO_LONG in (s, r) else device.get((s.decode(), r.decode(), q.decode()), 0) for s, r, q in names.tolist()], "i8")
     good = np.array([i in usable for i in ids.tolist()], bool)
     signs = {s for s, _, _ in device}
     known = np.array([s.decode() in signs for s, _, _ in names.tolist()], bool)
