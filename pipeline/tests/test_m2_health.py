@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory() as d:
         f.parent.mkdir(parents=True, exist_ok=True)
         lo = H.epoch(day)
         db.execute(f"COPY (SELECT * EXCLUDE (e), to_timestamp(e) AS cycle FROM allr WHERE e >= {lo} AND e < {lo + 86400}) TO '{f}' (FORMAT PARQUET)")
-        files.append({"path": str(f.relative_to(root)), "sha256": manifest.sha256_file(f)})
+        files.append({"path": str(f.relative_to(root)), "sha256": manifest.sha256_file(f), "rows": db.execute("SELECT count(*) FROM read_parquet(?)", [str(f)]).fetchone()[0]})
     m = {"files": files}
     (root / manifest.MANIFEST).write_text(json.dumps(m))
     sha = hashlib.sha256(manifest.canonical(m)).hexdigest()
@@ -189,6 +189,41 @@ with tempfile.TemporaryDirectory() as d:
     H.collect(D / "late", root, sha)
     H.END = dt.date(2025, 11, 16)
     refused("a month that runs past the end", lambda: H.judge(D / "late", D / "k"), "lack a day")
+    check("no day is without data", (res["months_without_data"], res["days_without_data"]), ([], []))
+
+    # a whole month lost, and one day beside it, between two that aren't
+    def lose(days, rows=0):
+        r2 = D / f"gap{len(list(D.glob('gap*')))}"
+        lost = []
+        for i in range(75):
+            day = dt.date(2025, 9, 2) + dt.timedelta(days=i)
+            f = r2 / "tier_a" / f"{day:%Y/%m}" / f"{day}.parquet"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            gone = days[0] <= day <= days[1]
+            shift = (day - first).days
+            db.execute(f"COPY (SELECT * EXCLUDE (e), to_timestamp(e + {(shift % n - shift) * -86400}) AS cycle FROM allr WHERE rx_device = 1 AND e >= {H.epoch(first) + shift % n * 86400}"
+                       f" AND e < {H.epoch(first) + (shift % n + 1) * 86400} AND {not gone}) TO '{f}' (FORMAT PARQUET)")
+            lost.append({"path": str(f.relative_to(r2)), "sha256": manifest.sha256_file(f), "rows": rows if gone else 1440})
+        (r2 / manifest.MANIFEST).write_text(json.dumps({"files": lost}))
+        return r2, hashlib.sha256(manifest.canonical({"files": lost})).hexdigest()
+
+    H.START = dt.date(2025, 9, 2)
+    r2, s2 = lose((dt.date(2025, 9, 30), dt.date(2025, 10, 31)))
+    H.collect(D / "g", r2, s2)
+    gap = H.judge(D / "g", D / "k")
+    check("a month without data is named, and isn't one where nobody passed", (gap["months_without_data"], len(gap["days_without_data"]), gap["days_without_data"][0], [k for k in gap["by_band_segment_month"] if k.endswith("202510")]), (["2025-10"], 32, "2025-09-30", []))
+    x = gap["by_band_segment_month"]
+    check("the schedule isn't proved across it, on the last cycle before and the first after", (x["103 main 202509"]["schedule_unknown"], x["103 main 202511"]["schedule_unknown"]), (2, 2))
+    refused("a month with rows by the manifest that arrives empty", lambda: H.collect(D / "h", *lose((dt.date(2025, 10, 1), dt.date(2025, 10, 31)), 1440)), "1,440 trials by the manifest, 0")
+    refused("and one day of it", lambda: H.collect(D / "i", *lose((dt.date(2025, 10, 5), dt.date(2025, 10, 5)), 1440)), "2025-10-05")
+    note = json.loads((D / "g/2025-10.parquet.json").read_text())
+    (D / "g/2025-10.parquet.json").write_text(json.dumps({**note, "receiver_cycles": 5}))
+    refused("a note that doesn't fit its file", lambda: H.judge(D / "g", D / "k"), "not the rows its note gives")
+    (D / "g/2025-10.parquet.json").write_text(json.dumps(note))
+    H.MOST = 0
+    refused("the memory stop", lambda: H.judge(D / "g", D / "k"), "memory passed")
+    H.MOST = 48
+    H.START = first
     # one cycle whose trials disagree on the receiver's reading
     f = root / files[0]["path"]
     db.execute(f"COPY (SELECT * REPLACE (CASE WHEN state = 'decoded' AND epoch(cycle) = {H.epoch(first)} THEN -99 ELSE rms_level END AS rms_level) FROM read_parquet('{f}')) TO '{f}.new' (FORMAT PARQUET)")

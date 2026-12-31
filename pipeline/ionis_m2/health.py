@@ -12,6 +12,8 @@ Each check says 0 pass, 1 fail or 2 unknown. Unknown never counts as passed.
 - An RX888 receiver is known by name only from October 2025's files. Any other receiver's `ov` of 0 while that fleet's count was stuck is unknown too, and counted apart.
 - `decodes_24h` leaves a trial's own decode out, so it differs between trials of a cycle: the lowest is used here.
 - A day's floor is judged from 360 readings or more, by UTC day. With fewer it is unknown. A flag is a suspected fault, not a diagnosis.
+- A day the extract has nothing for (all of October 2024 is one long loss) is named in the report, not counted as failed. The clock and the 14-day rules leave the cycles on either
+  side of a long gap unknown.
 - A clock value from before or after a silent hour is a stand-in, and counted apart.
 """
 import datetime as dt
@@ -19,6 +21,7 @@ import hashlib
 import json
 import os
 import resource
+import sys
 from pathlib import Path
 
 import duckdb
@@ -29,6 +32,7 @@ from ionis_extract import manifest
 from . import receivers as R
 
 START, END = dt.date(2023, 1, 16), dt.date(2025, 11, 16)              # the extract's training part, every day of it: both ends of a rule lie inside
+PEAK_UNIT, MOST = 2**30 if sys.platform == "darwin" else 2**20, 48       # ru_maxrss is bytes on a Mac, KiB on Linux; the GiB at which `judge` stops
 VERSION = 1                                                          # of what `collect` writes: a month written by another is refused
 DAY, HOUR = 86400, 3600
 RUN, SPREAD, DROP, BASE, NEED, OLD, READINGS = 30, 3.0, 6.0, 14, 7, 60, 360
@@ -133,7 +137,7 @@ def schedule(cycles, decodes, decodes_24h):
 
 # ---- reading ----
 def month_files(root, expected, first):
-    """One month's files up to the end of the training part, each proved against the extract's own manifest."""
+    """[(file, rows)] of one month up to the end of the training part, each proved against the extract's own manifest, which gives the rows."""
     m = json.loads((Path(root) / manifest.MANIFEST).read_bytes())
     if hashlib.sha256(manifest.canonical(m)).hexdigest() != expected:
         raise R.Refused("not the extract named")
@@ -143,7 +147,7 @@ def month_files(root, expected, first):
         if (d.year, d.month) == (first.year, first.month) and START <= d < END:
             if manifest.sha256_file(Path(root) / f["path"]) != f["sha256"]:
                 raise R.Refused(f"{d}: not the file the manifest records")
-            out.append(str(Path(root) / f["path"]))
+            out.append((str(Path(root) / f["path"]), f["rows"]))
     return sorted(out)
 
 
@@ -178,20 +182,25 @@ def collect(out, root, expected, only=None):
             kept_month(name, expected)
             continue
         files, began = month_files(root, expected, first), dt.datetime.now()
-        if [Path(f).stem for f in files] != days_of(first):
+        if [Path(f).stem for f, _ in files] != days_of(first):
             raise R.Refused(f"{first:%Y-%m}: the extract doesn't have every day of it")
         db = duckdb.connect()
         db.execute("SET temp_directory = ''; SET memory_limit = '24GB'; SET threads = 12; SET TimeZone = 'UTC'; SET preserve_insertion_order = false")
         part = Path(f"{name}.part")
         db.execute("CREATE TABLE r (device UINTEGER, band SMALLINT, segment VARCHAR, time BIGINT, rms FLOAT, ov BIGINT, dt FLOAT, h24 BIGINT, heard BOOLEAN, square VARCHAR, differ BOOLEAN)")
-        for f in files:                                                 # a day at a time: a cycle never spans two files
+        had = 0
+        for f, rows in files:                                           # a day at a time: a cycle never spans two files
             db.execute("""INSERT INTO r SELECT rx_device, band, segment::VARCHAR, epoch(cycle)::BIGINT, min(rms_level), coalesce(max(ov)::BIGINT, -1), min(dt_recent_median), coalesce(min(decodes_24h)::BIGINT, -1),
                 bool_or(state = 'decoded' AND mode = 'WSPR-2'), any_value(rx_grid)::VARCHAR, coalesce(min(rms_level) != max(rms_level) OR min(ov) != max(ov) OR min(dt_recent_median) != max(dt_recent_median), false)
                 FROM read_parquet(?) WHERE rx_device IS NOT NULL GROUP BY rx_device, band, segment, cycle""", [f])
+            now = db.execute("SELECT count(*) FROM r").fetchone()[0]
+            if (now > had) != (rows > 0):
+                raise R.Refused(f"{Path(f).stem}: {rows:,} trials by the manifest, {now - had:,} receiver-cycles read")
+            had = now
         n, differ, lo, hi = db.execute("SELECT count(*), count(*) FILTER (WHERE differ), min(time), max(time) FROM r").fetchone()
         if differ:
             raise R.Refused(f"{first:%Y-%m}: {differ} receiver-cycles hold more than one value of the same reading")
-        if not epoch(first) <= lo <= hi < epoch(dt.date.fromisoformat(Path(files[-1]).stem)) + DAY:
+        if n and not epoch(first) <= lo <= hi < epoch(dt.date.fromisoformat(Path(files[-1][0]).stem)) + DAY:
             raise R.Refused(f"{first:%Y-%m}: a cycle outside the month's days")
         db.execute(f"COPY (SELECT * EXCLUDE (differ) FROM r ORDER BY device, band, segment, time) TO '{part}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 200000)")
         db.close()
@@ -199,7 +208,7 @@ def collect(out, root, expected, only=None):
         note = {"version": VERSION, "extract": expected, "days": days_of(first), "receiver_cycles": n, "sha256": manifest.sha256_file(name)}
         Path(f"{name}.json.part").write_text(json.dumps(note))
         os.replace(f"{name}.json.part", f"{name}.json")                  # last: a month without its note is made again
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / PEAK_UNIT
         print(f"{first:%Y-%m}: {len(files)} days, {n:,} receiver-cycles, {(dt.datetime.now() - began).total_seconds():.0f} s, peak {peak:.1f} GiB", flush=True)
 
 
@@ -221,14 +230,26 @@ def judge(out, kept):
     if not epoch(START) <= (t := db.execute("SELECT min(time), max(time) FROM read_parquet(?)", [files]).fetchone())[0] <= t[1] < epoch(END):
         raise R.Refused("a cycle outside the training part")
     for m, n, note in zip(months(), files, notes):
-        lo, hi = db.execute("SELECT min(time), max(time) FROM read_parquet(?)", [n]).fetchone()
+        rows, lo, hi = db.execute("SELECT count(*), min(time), max(time) FROM read_parquet(?)", [n]).fetchone()
+        if rows != note["receiver_cycles"]:
+            raise R.Refused(f"{m:%Y-%m}: not the rows its note gives")
+        if not rows:
+            continue
         if not epoch(m) <= lo <= hi < epoch(dt.date.fromisoformat(note["days"][-1])) + DAY:
             raise R.Refused(f"{m:%Y-%m}: a cycle outside the month")
     devices = [r[0] for r in db.execute("SELECT DISTINCT device FROM read_parquet(?) ORDER BY 1", [files]).fetchall()]
     count, passing, hours, by_receiver, jumps, floors, lost_at = {}, {}, {}, {}, [], {}, {}
     unknown = {k: {"receivers": 0, "every_cycle_unknown": 0, "some_unknown": 0, "none_unknown": 0} for k in ("rx888", "other", "not_known")}
     lo, hi = (((d - dt.date(1970, 1, 1)).days) for d in R.OV_LOST)
-    for d in devices:
+    seen = {r[0] for r in db.execute(f"SELECT DISTINCT time // {DAY} FROM read_parquet(?)", [files]).fetchall()}
+    silent = [d for d in sum((n["days"] for n in notes), []) if epoch(dt.date.fromisoformat(d)) // DAY not in seen]
+    began = dt.datetime.now()
+    for done, d in enumerate(devices):
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / PEAK_UNIT
+        if done % 50 == 0:
+            print(f"{done} of {len(devices)} receivers, {(dt.datetime.now() - began).total_seconds():.0f} s, peak {peak:.1f} GiB", flush=True)
+        if peak > MOST:
+            raise R.Refused(f"memory passed {MOST} GiB after {done} receivers")
         r = {k: np.ma.filled(v, np.nan) if k in ("rms", "dt") else np.asarray(v) for k, v in db.execute(
             "SELECT band, segment, time, rms, ov, dt, h24, heard, square FROM read_parquet(?) WHERE device = ? ORDER BY band, segment, time", [files, d]).fetchnumpy().items()}
         kind = "rx888" if d in rx888 else "other" if d in october else "not_known"
@@ -307,7 +328,7 @@ def judge(out, kept):
             u = state[lost, 3] == UNKNOWN
             unknown[kind]["receivers"] += 1
             unknown[kind]["every_cycle_unknown" if u.all() else "some_unknown" if u.any() else "none_unknown"] += 1
-    result = {"limits": __doc__.split("Limits:")[1].strip(), "extract": notes[0]["extract"], "days": [str(START), str(END - dt.timedelta(days=1))], "part_months": {n.stem: f"{x['days'][0]} to {x['days'][-1]}" for n, x in zip(names, notes) if len(x["days"]) < 28}, "receivers": len(devices), "receivers_with_longitude_from_the_square": rough, "by_band_segment_month": count,
+    result = {"limits": __doc__.split("Limits:")[1].strip(), "extract": notes[0]["extract"], "days": [str(START), str(END - dt.timedelta(days=1))], "months_without_data": [n.stem for n, x in zip(names, notes) if not x["receiver_cycles"]], "days_without_data": silent, "part_months": {n.stem: f"{x['days'][0]} to {x['days'][-1]}" for n, x in zip(names, notes) if len(x["days"]) < 28}, "receivers": len(devices), "receivers_with_longitude_from_the_square": rough, "by_band_segment_month": count,
               "overload_by_solar_hour_pass_fail_unknown": {k: v.tolist() for k, v in sorted(hours.items())}, "overload_by_receiver": by_receiver,
               "overload_while_the_count_was_stuck": unknown, "steps_of_10_db": jumps, "floor_days_failed_by_spread_limit": floors,
               "by_solar_hour_rows": ["cycles", "pass"] + [f"{q}_{w}" for q in CHECKS for w in ("fail", "unknown")], "by_solar_hour": {k: v.tolist() for k, v in lost_at.items()}}
