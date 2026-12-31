@@ -80,7 +80,12 @@ blocks = np.array([blk("JO20", "FN31")])
 r = rows([(0, "A1AA", "JO20", "B1BB", "JN58", -20, 23), (0, "S1SS", "JO20", "B1BB", "JN58", -20, 23), (0, "A1AA", "JO20", "S1SS/P", "JN58", -20, 23),
           (0, "A1AA", "JO20", "C1CC", "FN31", -20, 23), (0, "A1AA", "FN42", "C1CC", "JO30", -20, 23), (0, "A1AA", "", "B1BB", "JN58", -20, 23), (0, "S1SS", "JO20", "B1BB", "", -20, 23)])
 k, n = M.keep(r, lambda c: c.startswith("S1SS"), blocks, T0, T1)
-check("sealed ends, sealed paths and rows without a square go", (len(k), n), (1, {"read": 7, "sealed_station": 3, "sealed_path_only": 2, "no_square_only": 1, "kept": 1}))
+check("sealed ends, sealed paths and rows without a square go", (len(k), n), (1, {"read": 7, "sealed_station": 3, "unreadable_callsign": 0, "sealed_path_only": 2, "no_square_only": 1, "kept": 1}))
+seal = lambda c: "K1ABC" in grouping.identities(c)
+odd = ["<K1ABC>", "K1ABC 1", "", "K1ABC\xe9".encode("latin-1"), "K1ABC/P", "K1ABC-2", "W1OK", "W1OK_KIWI", "DP0GVN.1"]
+r2 = rows([(0, c, "JO20", "B1BB", "JN58", -20, 23) for c in odd] + [(0, "B1BB", "JO20", c, "JN58", -20, 23) for c in odd])
+k, n = M.keep(r2, seal, blocks, T0, T1)
+check("callsigns that can't be checked go, at either end", (n["sealed_station"], n["unreadable_callsign"], n["kept"], sorted({x.decode() for x in k["tx"]} - {"B1BB"})), (4, 8, 6, ["DP0GVN.1", "W1OK", "W1OK_KIWI"]))
 refused("a row outside the days", lambda: M.keep(rows([(31 * 720, "A", "JO20", "B", "JN58", 0, 23)]), lambda c: False, blocks, T0, T1), "outside the days")
 refused("a read into the sealed period", lambda: M.where("silver", "2026-05-01", "2026-07-01", (10,)), "sealed period")
 check("every planned read stops before it", all(M.where(*v) for v in M.READS.values()), True)
@@ -195,8 +200,8 @@ def cube(share, rate, band=10):
 
 noonish = lambda u: 11 <= u <= 14
 mix = lambda u: (.8, .1, .1) if noonish(u) else (.3, .35, .35)
-check("a trough that is only a change of mix is removed", M.judge(*cube(mix, lambda u: (.02, .12, .12)), 10)["verdict"], "removed by geometry and composition")
-check("a trough within the long bins is not", M.judge(*cube(mix, lambda u: (.02, .08, .08) if noonish(u) else (.02, .12, .12)), 10)["verdict"], "not removed")
+check("a trough that is only a change of mix is removed", M.judge(*cube(mix, lambda u: (.02, .12, .12)), 10)["verdict"], "removed by distance and corridor mix")
+check("a trough within the long bins is not", M.judge(*cube(mix, lambda u: (.02, .08, .08) if noonish(u) else (.02, .12, .12)), 10)["verdict"], "not removed by distance and corridor mix")
 check("no trough to begin with", M.judge(*cube(lambda u: (.3, .35, .35), lambda u: (.02, .12, .12)), 10)["verdict"], "no trough to begin with")
 check("a trough and no 4,000-8,000 km paths is not settled", M.judge(*cube(lambda u: (.8, .2, 0) if noonish(u) else (.3, .7, 0), lambda u: (.02, .12, .12)), 10)["verdict"], "not settled")
 
@@ -206,11 +211,11 @@ c, h = cube(lambda u: (.02, .49, .49), long_dip)
 for x in (c, h):
     x[:, 0, 0, 3:, :] = 0                                # no long-path candidates at 00 UTC
 got = M.judge(c, h, 10)
-check("cells empty at midnight only are kept", (got["fixed_mix"]["candidates_covered"], got["fixed_mix"]["class"], got["verdict"]), (1.0, "trough", "not removed"))
+check("cells empty at midnight only are kept", (got["fixed_mix"]["candidates_covered"], got["fixed_mix"]["class"], got["verdict"]), (1.0, "trough", "not removed by distance and corridor mix"))
 for x in (c, h):
     x[:, 9:11, :, 3:, :] = 0                             # and none in the morning window
 got = M.judge(c, h, 10)
-check("cells empty in a window: not settled, never removed", (got["fixed_mix"]["candidates_covered"] < .95, got["fixed_mix"]["class"], got["verdict"] == "removed by geometry and composition"), (True, "too few", False))
+check("cells empty in a window: not settled, never removed", (got["fixed_mix"]["candidates_covered"] < .95, got["fixed_mix"]["class"], got["verdict"] == "removed by distance and corridor mix"), (True, "too few", False))
 c, h = (np.zeros((31, 24, 24, 6, 4), "i8") for _ in range(2))
 for u in range(24):
     c[:, u, u, 1, 0], h[:, u, u, 1, 0] = 94996, 9500
@@ -221,7 +226,7 @@ check("a small sample is too few for the fixed mix too", M.fixed_mix(c // 3000, 
 c, h = cube(mix, lambda u: (.02, .08, .12) if 11 <= u < 13 else (.02, .12, .12))
 c[..., 4, :], h[..., 4, :] = c[..., 4, :] // 2000, 0
 check("a proven trough at 2,000-4,000 km is not removed, whatever 4,000-8,000 km lacks",
-      (M.judge(c, h, 10)["by_solar"]["4,000-8,000 km, all"]["class"], M.judge(c, h, 10)["verdict"]), ("too few", "not removed"))
+      (M.judge(c, h, 10)["by_solar"]["4,000-8,000 km, all"]["class"], M.judge(c, h, 10)["verdict"]), ("too few", "not removed by distance and corridor mix"))
 
 print(f"\n{len(failures)} failures" if failures else "\nall pass")
 sys.exit(1 if failures else 0)

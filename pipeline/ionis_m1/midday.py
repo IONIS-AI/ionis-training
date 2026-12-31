@@ -11,7 +11,8 @@ was reported with most often there (ties: the first alphabetically).
 It proves no receiver was listening and controls nobody's noise, so it says nothing about how often a band is open, or about the night.
 
 **Sealed stations and paths** go before anything is computed, receivers included. A row with no usable square at both ends can't be checked
-and goes too. A candidate pair on a sealed path is no candidate: left in, it would count as never heard. Cycles whose reports are known to be
+and goes too, as does one with a callsign that is empty or holds anything but letters, digits and / - _ . ('<K1ABC>' would not be known as K1ABC).
+A candidate pair on a sealed path is no candidate: left in, it would count as never heard. Cycles whose reports are known to be
 incomplete (`coverage_unknown`) are left out whole.
 
 **Decided before any data was read:**
@@ -21,8 +22,11 @@ incomplete (`coverage_unknown`) are left out whole.
   if above, else **unclear**. Fewer than 1,000 candidates or 30 heard in any of the three windows: **too few**.
 - The *fixed mix* is the UTC curve every window would have with the month's own average mix of distance bins and corridors: composition removed.
   It uses the cells with candidates in all three windows. They must hold 95 % of all candidates, or it is **too few**, as with the minimums above.
-- On 10 m, if the UTC curve has a trough, and still has one over the fixed mix's cells: **not removed** if the fixed mix, 2,000-4,000 km or
-  4,000-8,000 km (these two by solar time) has one; **removed by geometry and composition** if all three have none; otherwise **not settled**.
+- On 10 m, if the UTC curve has a trough, and still has one over the fixed mix's cells: **not removed by distance and corridor mix** if the fixed mix, 2,000-4,000 km or
+  4,000-8,000 km (these two by solar time) has one; **removed by distance and corridor mix** if all three have none; otherwise **not settled**.
+- The mix holds distance and corridor fixed, not which stations are on: weak stations joining at midday can still make a trough inside a bin. So
+  "not removed" does not show that the band closes.
+- Days are resampled one at a time, but conditions last several days, so the intervals are probably too narrow.
 - 80 m is judged by what its plan expects: a midday trough at 100-500 and 500-1,500 km, none in groundwave.
 - January 2025 is the result. January 2026 is a comparison that sets nothing, and its figures won't equal the study's: sealed stations and
   paths are gone and the archive has been corrected since.
@@ -59,6 +63,7 @@ _COLS = {"silver": "toUnixTimestamp(timestamp), toUnixTimestamp(cycle), toFixedS
          "bronze": "toUnixTimestamp(timestamp), toUInt32(intDiv(toUnixTimestamp(timestamp), 120) * 120), callsign, reporter,"
                    " toFixedString(substring(toString(grid), 1, 4), 4), toFixedString(substring(toString(reporter_grid), 1, 4), 4),"
                    " snr, power, toUInt8(code = 1), toUInt8(0), band"}
+_CALL = re.compile(rb"[A-Za-z0-9/_.-]+")
 CORRIDORS = ("EU-internal", "EU-NA", "NA-internal", "other")
 LABELS = {10: ("0-150", "150-1,000", "1,000-2,000", "2,000-4,000", "4,000-8,000", "over 8,000"),
           80: ("0-100", "100-500", "500-1,500", "1,500-3,500", "over 3,500")}
@@ -94,14 +99,16 @@ def keep(rows, sealed, blocks, lo, hi):
         raise ValueError("a row outside the days asked for")
     a, b = _square(rows["txg"]), _square(rows["rxg"])
     square = (a >= 0) & (b >= 0)
-    station = np.zeros(len(rows), bool)
+    station, unreadable = np.zeros(len(rows), bool), np.zeros(len(rows), bool)
     for end in ("tx", "rx"):
         names, at = np.unique(rows[end], return_inverse=True)
-        station |= np.array([sealed(n.decode("utf-8", "replace").strip()) for n in names], bool)[at]
+        good = [bool(_CALL.fullmatch(n)) for n in names]
+        unreadable |= ~np.array(good, bool)[at]
+        station |= np.array([g and sealed(n.decode()) for n, g in zip(names, good)], bool)[at]
     path = square & np.isin(_block(a, b), blocks)
-    ok = square & ~station & ~path
-    return rows[ok], {"read": len(rows), "sealed_station": int(station.sum()), "sealed_path_only": int((path & ~station).sum()),
-                      "no_square_only": int((~square & ~station).sum()), "kept": int(ok.sum())}
+    ok = square & ~station & ~path & ~unreadable
+    return rows[ok], {"read": len(rows), "sealed_station": int(station.sum()), "unreadable_callsign": int((unreadable & ~station).sum()),
+                      "sealed_path_only": int((path & ~station & ~unreadable).sum()), "no_square_only": int((~square & ~station & ~unreadable).sum()), "kept": int(ok.sum())}
 
 
 def fetch(client, name, sealed, blocks, out):
@@ -298,7 +305,7 @@ def judge(cand, heard, band):
         start, same = out["by_utc"]["class"], out["fixed_mix"]["same_cells_unmixed"]["class"]
         rest = {out["fixed_mix"]["class"], cls("2,000-4,000"), cls("4,000-8,000")}
         out["verdict"] = ("no trough to begin with" if start == "none" else "not settled" if not start == same == "trough"
-                          else "not removed" if "trough" in rest else "removed by geometry and composition" if rest == {"none"} else "not settled")
+                          else "not removed by distance and corridor mix" if "trough" in rest else "removed by distance and corridor mix" if rest == {"none"} else "not settled")
     else:
         seen = {"0-100": cls("0-100"), "100-500": cls("100-500"), "500-1,500": cls("500-1,500")}
         out["verdict"] = "as the plan expects" if seen == {"0-100": "none", "100-500": "trough", "500-1,500": "trough"} else f"not as the plan expects: {seen}"
@@ -309,7 +316,7 @@ def analyse(out):
     """Counts and judgements for every read, band and variant, from the kept rows alone; the copy of the sealed blocks is deleted at the end."""
     out = Path(out)
     blocks = np.load(out / "sealed-blocks.npy")
-    result = {"decided": re.sub(r"\s+", " ", __doc__.split("**Decided before any data was read:**")[1]).strip(), "runs": {}}
+    result = {"decided": re.sub(r"\s+", " ", __doc__.split("**Decided before any data was read:**")[1]).strip(), "intervals": "single days resampled; probably too narrow, because conditions last several days", "runs": {}}
     for name, (source, _, _, bands) in READS.items():
         for band in bands:
             rows = np.load(out / f"{name}-{band}m.npy")
