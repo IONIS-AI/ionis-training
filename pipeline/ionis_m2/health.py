@@ -74,10 +74,9 @@ def floor(day, spread, middle, n, limit=SPREAD):
         low = spread[k] < limit
         if low and ref is not None and middle[k] <= ref - DROP:
             state[k] = FAIL
-            if held is None and k and day[k - 1] == day[k] - 1:
+            if held is None and k and day[k - 1] == day[k] - 1 and n[k - 1] >= READINGS:
                 state[k - 1] = FAIL
-                if base[-1][0] == day[k - 1]:
-                    base.pop()
+                base.pop()                                              # a full day outside a spell is always the last one in
             held, last = ref, day[k]
             continue
         if held is not None:
@@ -212,7 +211,9 @@ def judge(out, kept):
     notes = [kept_month(n) for n in names]
     if len({n["extract"] for n in notes}) != 1 or sum((n["days"] for n in notes), []) != [str(START + dt.timedelta(days=i)) for i in range((END - START).days)]:
         raise R.Refused("the months are from two extracts, or lack a day")
-    rx888, october = set(json.loads((kept / "places.json").read_text())["ka9q"]), set(np.unique(np.load(kept / "noise.npy", mmap_mode="r")["device"]).tolist())
+    p = json.loads((kept / "places.json").read_text())
+    longitude, rough = {int(d): v for d, v in p["longitude"].items()}, 0
+    rx888, october = set(p["ka9q"]), set(np.unique(np.load(kept / "noise.npy", mmap_mode="r")["device"]).tolist())
     db = duckdb.connect()
     db.execute("SET temp_directory = ''; SET memory_limit = '24GB'")
     files = [str(n) for n in names]
@@ -237,7 +238,9 @@ def judge(out, kept):
         offset = r["dt"][known].astype(float)[first]
         if (r["dt"][known].astype(float) != offset[np.searchsorted(at, r["time"][known])]).any():
             raise R.Refused("a receiver has two clock readings in one cycle")
-        lon = R.locator_centre(str(r["square"][0]) + "mm")[1] if r["square"][0] else None
+        lon = longitude.get(d)
+        if lon is None and r["square"][0]:                                # only its 4-character square is known: its middle, up to 1 degree or 4 minutes out
+            lon, rough = R.locator_centre(str(r["square"][0]) + "mm")[1], rough + 1
         date = r["time"].astype("datetime64[s]").astype("datetime64[M]").astype("i8")                   # months since 1970
         month = (1970 + date // 12) * 100 + date % 12 + 1
         state = np.zeros((len(day), len(CHECKS)), "i1")
@@ -303,7 +306,7 @@ def judge(out, kept):
             u = state[lost, 3] == UNKNOWN
             unknown[kind]["receivers"] += 1
             unknown[kind]["every_cycle_unknown" if u.all() else "some_unknown" if u.any() else "none_unknown"] += 1
-    result = {"limits": __doc__.split("Limits:")[1].strip(), "extract": notes[0]["extract"], "days": [str(START), str(END - dt.timedelta(days=1))], "part_months": {n.stem: f"{x['days'][0]} to {x['days'][-1]}" for n, x in zip(names, notes) if len(x["days"]) < 28}, "receivers": len(devices), "by_band_segment_month": count,
+    result = {"limits": __doc__.split("Limits:")[1].strip(), "extract": notes[0]["extract"], "days": [str(START), str(END - dt.timedelta(days=1))], "part_months": {n.stem: f"{x['days'][0]} to {x['days'][-1]}" for n, x in zip(names, notes) if len(x["days"]) < 28}, "receivers": len(devices), "receivers_with_longitude_from_the_square": rough, "by_band_segment_month": count,
               "overload_by_solar_hour_pass_fail_unknown": {k: v.tolist() for k, v in sorted(hours.items())}, "overload_by_receiver": by_receiver,
               "overload_while_the_count_was_stuck": unknown, "steps_of_10_db": jumps, "floor_days_failed_by_spread_limit": floors,
               "by_solar_hour_rows": ["cycles", "pass"] + [f"{q}_{w}" for q in CHECKS for w in ("fail", "unknown")], "by_solar_hour": {k: v.tolist() for k, v in lost_at.items()}}

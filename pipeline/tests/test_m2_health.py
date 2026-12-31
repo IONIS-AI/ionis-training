@@ -56,6 +56,7 @@ check("3 dB of spread can't fail, even with no history", (fl((3, -170)), fl(*[ok
 check("6 earlier days are too few to judge by", fl(*[ok] * 6, dead)[-1], U)
 check("a gap in the record: the day before isn't the day before", fl(*[ok] * 8, dead, at=[*range(8), 20]), [P] * 8 + [F])
 check("few readings are unknown, whatever the spread, and never in the baseline", (fl(*[ok] * 8, (1, -170), (5, -140), n=[720] * 8 + [359] * 2)[-2:], fl(*[ok] * 9, dead, n=[359] * 9 + [720])[-1]), ([U, U], U))
+check("a short day before a failed one stays unknown", fl(*[ok] * 8, (9, -140), dead, n=[720] * 8 + [100, 720])[-3:], [P, U, F])
 check("dead for 90 days stays failed, though its baseline is over 60 days old", fl(*[ok] * 10, *[dead] * 90, (30, -141), ok), [P] * 9 + [F] * 92 + [P])
 check("dead for 90 days with short days in it", fl(*[ok] * 10, *[dead] * 90, ok, n=[720] * 10 + [720] * 40 + [100] + [720] * 49 + [720]), [P] * 9 + [F] * 41 + [U] + [F] * 50)
 check("a spell can't start against days over 60 days old", (fl(*[ok] * 8, dead, at=[*range(8), 61])[-1], fl(*[ok] * 8, dead, at=[*range(8), 62])[-1]), (F, U))
@@ -154,7 +155,7 @@ with tempfile.TemporaryDirectory() as d:
     k = np.zeros(5, R.NOISE)
     k["device"] = range(1, 6)
     np.save(D / "k/noise.npy", k)
-    (D / "k/places.json").write_text(json.dumps({"ka9q": [3]}))
+    (D / "k/places.json").write_text(json.dumps({"ka9q": [3], "longitude": {"1": 90.0, "3": 90.0}}))
     res = H.judge(D / "o", D / "k")
     c, nov = res["by_band_segment_month"], json.loads((D / "o/passing.json").read_text())["103 main 202511"]
     x = c["103 main 202511"]
@@ -173,6 +174,8 @@ with tempfile.TemporaryDirectory() as d:
     g = dict(zip(res["by_solar_hour_rows"], res["by_solar_hour"]["103 main 202511"]))
     check("the losses add up by solar hour and by combination", (sum(g["cycles"]), sum(g["pass"]), sum(g["overload_unknown"]), sum(x["lost_by_combination"].values())), (x["cycles"], x["pass"], x["overload_unknown"], x["cycles"] - x["pass"]))
     check("floor days under three limits", res["floor_days_failed_by_spread_limit"]["103 main"], {"2 dB": 11, "3 dB": 11, "4 dB": 11, "days": 6 * n})
+    fails = np.array(res["overload_by_solar_hour_pass_fail_unknown"]["103 other"])[:, 1]
+    check("the known longitude is used, the square's middle otherwise", (res["receivers_with_longitude_from_the_square"], np.flatnonzero(fails).tolist()), (4, [6]))
     who = res["overload_by_receiver"]
     check("overload by receiver: known, and all unknown isn't none", (who[1]["share_of_the_known"], who[3]["share_of_the_known"], who[3]["pass_fail_unknown"]), (round(1 / 720, 4), None, [0, 0, n * 720]))
     check("part months are named", res["part_months"], {"2025-10": "2025-10-17 to 2025-10-31", "2025-11": "2025-11-01 to 2025-11-15"})
