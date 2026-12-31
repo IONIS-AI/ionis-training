@@ -11,7 +11,8 @@ Each check says 0 pass, 1 fail or 2 unknown. Unknown never counts as passed.
 
 - An RX888 receiver is known by name only from October 2025's files. Any other receiver's `ov` of 0 while that fleet's count was stuck is unknown too, and counted apart.
 - `decodes_24h` leaves a trial's own decode out, so it differs between trials of a cycle: the lowest is used here.
-- A day's floor is judged from 360 readings or more. A day with fewer is unknown when its spread is under 3 dB, and never enters the baseline.
+- A day's floor is judged from 360 readings or more, by UTC day. With fewer it is unknown. A flag is a suspected fault, not a diagnosis.
+- A clock value from before or after a silent hour is a stand-in, and counted apart.
 """
 import datetime as dt
 import hashlib
@@ -30,7 +31,7 @@ from . import receivers as R
 START, END = dt.date(2023, 1, 16), dt.date(2025, 11, 16)              # the extract's training part, every day of it: both ends of a rule lie inside
 VERSION = 1                                                          # of what `collect` writes: a month written by another is refused
 DAY, HOUR = 86400, 3600
-RUN, SPREAD, DROP, BASE, NEED, READINGS = 30, 3.0, 6.0, 14, 7, 360
+RUN, SPREAD, DROP, BASE, NEED, OLD, READINGS = 30, 3.0, 6.0, 14, 7, 60, 360
 CLOCK, STEP = 1.0, 10.0
 PASS, FAIL, UNKNOWN = 0, 1, 2
 CHECKS = ("constant", "floor", "clock", "overload", "schedule")
@@ -56,37 +57,36 @@ def daily(time, rms):
     return day, spread, middle, n
 
 
-def floor(day, spread, middle, n):
-    """Each day's state. A failed day never enters the baseline, nor do the days either side of a failed spell, which are out too. A spell keeps the baseline it
-    began with until a day shows recovery: 3 dB of spread or more, or a level back within 6 dB."""
-    state, base = np.zeros(len(day), "i8"), []                          # base: (day, median) of days that count as normal
-    judged, held, last = False, None, None                              # 7 days once seen; the spell's baseline; the last failed day
+def floor(day, spread, middle, n, limit=SPREAD):
+    """Each day's state. A spell starts against the last 7 to 14 normal days, none over 60 days old, and keeps that baseline, however long it lasts, until a full day shows
+    recovery: 3 dB of spread or more, or a level back within 6 dB. No day of it enters a baseline, nor do the days either side, which are out too. A short day is
+    unknown and changes nothing. A full day unknown only for want of history does enter, or a site with steady local noise would never have one."""
+    state, base = np.full(len(day), UNKNOWN), []                        # base: (day, median)
+    held, last = None, None                                             # the spell's baseline; its last failed day
     for k in range(len(day)):
-        if not n[k]:
-            state[k] = UNKNOWN
+        if n[k] < READINGS:
             continue
-        low, enough = spread[k] < SPREAD, n[k] >= READINGS
-        judged = judged or len(base) >= NEED
-        ref = held if held is not None else np.median([m for _, m in base[-BASE:]]) if judged else None
-        down = low and ref is not None and middle[k] <= ref - DROP
-        if down and enough:
+        if held is None:
+            use = [m for d, m in base[-BASE:] if d >= day[k] - OLD]
+            ref = np.median(use) if len(use) >= NEED else None
+        else:
+            ref = held
+        low = spread[k] < limit
+        if low and ref is not None and middle[k] <= ref - DROP:
             state[k] = FAIL
-            if held is None:
-                held = ref
-                if k and day[k - 1] == day[k] - 1:
-                    state[k - 1] = FAIL
-                    if base[-1][0] == day[k - 1]:
-                        base.pop()
-            last = day[k]
+            if held is None and k and day[k - 1] == day[k] - 1:
+                state[k - 1] = FAIL
+                if base[-1][0] == day[k - 1]:
+                    base.pop()
+            held, last = ref, day[k]
             continue
-        if held is not None and not down:
+        if held is not None:
             held = None
             if last == day[k] - 1:
                 state[k] = FAIL
                 continue
-        state[k] = UNKNOWN if low and (ref is None or not enough) else PASS
-        if enough:
-            base.append((day[k], middle[k]))
+        state[k] = UNKNOWN if low and ref is None else PASS
+        base.append((day[k], middle[k]))
     return state
 
 
@@ -107,18 +107,20 @@ def steps(day, spread, middle, n, state):
     return out
 
 
-def clock(cycles, times, offsets):
-    """(state, whether the 24-hour rule was needed) at `cycles`, from one receiver's `offsets` at `times` on any band, nan when nothing was decoded for an hour."""
-    ok = np.isfinite(offsets)
+def clock(cycles, times, offsets, near=DAY):
+    """(state, whether a stand-in was needed) at `cycles`, from one receiver's `offsets` at `times` on any band, nan when nothing was decoded for an hour. A value covers the hour
+    before it, so the later stand-in is over an hour after the cycle: any sooner and it could hold the cycle's own decodes."""
+    ok = np.isfinite(offsets) & (times < epoch(END))
     t, v = times[ok], np.abs(offsets[ok]) <= CLOCK + 1e-6
-    b, a = np.searchsorted(t, cycles, side="right") - 1, np.searchsorted(t, cycles, side="left")
-    has_b, has_a = b >= 0, a < len(t)
-    has_b[has_b] = cycles[has_b] - t[b[has_b]] <= DAY
-    has_a[has_a] = t[a[has_a]] - cycles[has_a] <= DAY
-    good = lambda has, i: np.where(has, v[np.where(has, i, 0)] if len(t) else False, True)
-    out = np.where(~good(has_b, b) | ~good(has_a, a), FAIL, np.where(has_b & has_a, PASS, UNKNOWN))
-    exact = has_b & (t[np.where(has_b, b, 0)] == cycles) if len(t) else np.zeros(len(cycles), bool)
-    return out, ~exact
+    if not len(t):
+        return np.full(len(cycles), UNKNOWN), np.ones(len(cycles), bool)
+    b, a = np.searchsorted(t, cycles, side="right") - 1, np.searchsorted(t, cycles + HOUR, side="right")
+    tb, ta = t[np.maximum(b, 0)], t[np.minimum(a, len(t) - 1)]
+    has_b, has_a = (b >= 0) & (cycles - tb <= near), (a < len(t)) & (ta - cycles <= near)
+    own = (b >= 0) & (tb == cycles)
+    vb, va = v[np.maximum(b, 0)], v[np.minimum(a, len(t) - 1)]
+    stand_in = np.where((has_b & ~vb) | (has_a & ~va), FAIL, np.where(has_b & has_a, PASS, UNKNOWN))
+    return np.where(own, np.where(vb, PASS, FAIL), stand_in), ~own
 
 
 def overload(ov, rx888, day, positive_days):
@@ -216,8 +218,12 @@ def judge(out, kept):
     files = [str(n) for n in names]
     if not epoch(START) <= (t := db.execute("SELECT min(time), max(time) FROM read_parquet(?)", [files]).fetchone())[0] <= t[1] < epoch(END):
         raise R.Refused("a cycle outside the training part")
+    for m, n, note in zip(months(), files, notes):
+        lo, hi = db.execute("SELECT min(time), max(time) FROM read_parquet(?)", [n]).fetchone()
+        if not epoch(m) <= lo <= hi < epoch(dt.date.fromisoformat(note["days"][-1])) + DAY:
+            raise R.Refused(f"{m:%Y-%m}: a cycle outside the month")
     devices = [r[0] for r in db.execute("SELECT DISTINCT device FROM read_parquet(?) ORDER BY 1", [files]).fetchall()]
-    count, passing, hours, by_receiver, jumps = {}, {}, {}, {}, []
+    count, passing, hours, by_receiver, jumps, floors, lost_at = {}, {}, {}, {}, [], {}, {}
     unknown = {k: {"receivers": 0, "every_cycle_unknown": 0, "some_unknown": 0, "none_unknown": 0} for k in ("rx888", "other", "not_known")}
     lo, hi = (((d - dt.date(1970, 1, 1)).days) for d in R.OV_LOST)
     for d in devices:
@@ -237,6 +243,8 @@ def judge(out, kept):
         state = np.zeros((len(day), len(CHECKS)), "i1")
         state[:, 3] = overload(r["ov"], kind != "other", day, positive)
         state[:, 2], far = clock(r["time"], at, offset)
+        six = clock(r["time"], at, offset, 6 * HOUR)[0]
+        hour = R.solar(r["time"], lon)[1] if lon is not None else None
         for b in np.unique(r["band"]):
             on = r["band"] == b
             heard = r["time"][on & r["heard"].astype(bool)]
@@ -244,22 +252,36 @@ def judge(out, kept):
             for s in np.unique(r["segment"][on]):
                 k = np.flatnonzero(on & (r["segment"] == s))
                 rms = r["rms"][k].astype(float)
+                floors.setdefault(f"{b} {s}", {"2 dB": 0, "3 dB": 0, "4 dB": 0, "days": 0})
                 state[k, 0] = constant(rms)
                 days = daily(r["time"][k], rms)
                 f = floor(*days)
                 state[k, 1] = f[np.searchsorted(days[0], day[k])]
+                for limit in (2.0, SPREAD, 4.0):
+                    floors[f"{b} {s}"][f"{limit:g} dB"] += int((floor(*days, limit) == FAIL).sum())
+                floors[f"{b} {s}"]["days"] += len(days[0])
                 jumps += [{"device": int(d), "band": int(b), "segment": str(s), "day": str(dt.date(1970, 1, 1) + dt.timedelta(days=x)), "change_db": round(c, 1)} for x, c in steps(*days, f)]
                 for m in np.unique(month[k]):
                     i = k[month[k] == m]
                     x, name = state[i], f"{b} {s} {m}"
                     c = count.setdefault(name, {"receivers": 0, "cycles": 0, "pass": 0, "receivers_passing": 0, "receivers_passing_without_overload_rule": 0, "receivers_passing_with_unknown_overload": 0,
-                                                "pass_without_overload_rule": 0, "pass_with_unknown_overload": 0, "clock_by_24_hour_rule": 0, **{f"{q}_{w}": 0 for q in CHECKS for w in ("fail", "unknown", "alone")}})
+                                                "pass_without_overload_rule": 0, "pass_with_unknown_overload": 0, "clock_stand_in": 0, "clock_stand_in_passed": 0, "clock_stand_in_passed_with_6_hours": 0, "lost_by_combination": {}, **{f"{q}_{w}": 0 for q in CHECKS for w in ("fail", "unknown", "alone")}})
                     ok = x == PASS
                     others = ok[:, [0, 1, 2, 4]].all(1)
                     full = ok.all(1)
                     c["receivers"] += 1
                     c["cycles"] += len(i)
-                    c["clock_by_24_hour_rule"] += int(far[i].sum())
+                    c["clock_stand_in"] += int(far[i].sum())
+                    c["clock_stand_in_passed"] += int((far[i] & ok[:, 2]).sum())
+                    c["clock_stand_in_passed_with_6_hours"] += int((far[i] & (six[i] == PASS)).sum())
+                    for mask, many in zip(*np.unique((~ok) @ (1 << np.arange(len(CHECKS))), return_counts=True)):
+                        if mask:
+                            w = "+".join(q for e, q in enumerate(CHECKS) if mask >> e & 1)
+                            c["lost_by_combination"][w] = c["lost_by_combination"].get(w, 0) + int(many)
+                    if hour is not None:                                   # by solar hour: all cycles, those that pass, then each check's fails and unknowns
+                        g = lost_at.setdefault(name, np.zeros((2 + 2 * len(CHECKS), 24), "i8"))
+                        for e, w in enumerate([np.ones(len(i), bool), full] + [x[:, q] == v for q in range(len(CHECKS)) for v in (FAIL, UNKNOWN)]):
+                            g[e] += np.bincount(hour[i][w], minlength=24)
                     for key, v in (("", full), ("_without_overload_rule", others), ("_with_unknown_overload", others & (x[:, 3] != FAIL))):
                         c[f"pass{key}"] += int(v.sum())
                         c[f"receivers_passing{key}"] += bool(v.any())
@@ -270,7 +292,7 @@ def judge(out, kept):
                     if full.any():
                         passing.setdefault(name, {})[int(d)] = [int(full.sum()), len(i)]
             if lon is not None:
-                _, h = R.solar(r["time"][on], lon)
+                h = hour[on]
                 q = hours.setdefault(f"{b} {kind}", np.zeros((24, 3), "i8"))
                 for w in (PASS, FAIL, UNKNOWN):
                     q[:, w] += np.bincount(h[state[on, 3] == w], minlength=24)
@@ -283,7 +305,8 @@ def judge(out, kept):
             unknown[kind]["every_cycle_unknown" if u.all() else "some_unknown" if u.any() else "none_unknown"] += 1
     result = {"limits": __doc__.split("Limits:")[1].strip(), "extract": notes[0]["extract"], "days": [str(START), str(END - dt.timedelta(days=1))], "part_months": {n.stem: f"{x['days'][0]} to {x['days'][-1]}" for n, x in zip(names, notes) if len(x["days"]) < 28}, "receivers": len(devices), "by_band_segment_month": count,
               "overload_by_solar_hour_pass_fail_unknown": {k: v.tolist() for k, v in sorted(hours.items())}, "overload_by_receiver": by_receiver,
-              "overload_while_the_count_was_stuck": unknown, "steps_of_10_db": jumps}
+              "overload_while_the_count_was_stuck": unknown, "steps_of_10_db": jumps, "floor_days_failed_by_spread_limit": floors,
+              "by_solar_hour_rows": ["cycles", "pass"] + [f"{q}_{w}" for q in CHECKS for w in ("fail", "unknown")], "by_solar_hour": {k: v.tolist() for k, v in lost_at.items()}}
     (out / "health.json").write_text(json.dumps(result))
     (out / "passing.json").write_text(json.dumps(passing))
     print("receivers", len(devices), "months", len(names), "overload while stuck", unknown, "steps", len(jumps), flush=True)

@@ -55,11 +55,16 @@ check("a drop under 6 dB passes, one of 6 fails", (fl(*[ok] * 8, (1, -145.9))[-1
 check("3 dB of spread can't fail, even with no history", (fl((3, -170)), fl(*[ok] * 8, (3, -170))[-1]), ([P], P))
 check("6 earlier days are too few to judge by", fl(*[ok] * 6, dead)[-1], U)
 check("a gap in the record: the day before isn't the day before", fl(*[ok] * 8, dead, at=[*range(8), 20]), [P] * 8 + [F])
-check("few readings: unknown when even, passed when not, never in the baseline", (fl(*[ok] * 8, (1, -170), (5, -170), n=[720] * 8 + [359] * 2)[-2:], fl(*[dead] * 9, dead, n=[359] * 9 + [720])[-1]), ([U, P], U))
+check("few readings are unknown, whatever the spread, and never in the baseline", (fl(*[ok] * 8, (1, -170), (5, -140), n=[720] * 8 + [359] * 2)[-2:], fl(*[ok] * 9, dead, n=[359] * 9 + [720])[-1]), ([U, U], U))
+check("dead for 90 days stays failed, though its baseline is over 60 days old", fl(*[ok] * 10, *[dead] * 90, (30, -141), ok), [P] * 9 + [F] * 92 + [P])
+check("dead for 90 days with short days in it", fl(*[ok] * 10, *[dead] * 90, ok, n=[720] * 10 + [720] * 40 + [100] + [720] * 49 + [720]), [P] * 9 + [F] * 41 + [U] + [F] * 50)
+check("a spell can't start against days over 60 days old", (fl(*[ok] * 8, dead, at=[*range(8), 61])[-1], fl(*[ok] * 8, dead, at=[*range(8), 62])[-1]), (F, U))
+check("six days left after a spell are too few to judge the next even day", fl(*[ok] * 7, (1, -170), ok, (1, -140)), [P] * 6 + [F] * 3 + [U])
+check("a second spell is judged afresh", fl(*[ok] * 9, dead, ok, ok, dead, ok, ok), [P] * 8 + [F] * 3 + [F, F, F, P])
 check("no reading at all is unknown", fl(ok, (np.nan, np.nan), n=[720, 0]), [P, U])
 check("7 days, then dead: taking out the edge day doesn't end the spell", fl(*[ok] * 7, *[(1, -170)] * 3, ok), [P] * 6 + [F] * 5)
-check("a gap after a failed day: the next day isn't its neighbour", fl(*[ok] * 8, dead, (9, -140), at=[*range(9), 20], n=[720] * 9 + [100]), [P] * 7 + [F, F, P])
-check("a short day at the old level ends the spell, and is its edge", fl(*[ok] * 8, dead, (1, -140), ok, n=[720] * 9 + [100, 720]), [P] * 7 + [F] * 3 + [P])
+check("a gap after a failed day: the next day isn't its neighbour", fl(*[ok] * 8, dead, (9, -140), at=[*range(9), 20]), [P] * 7 + [F, F, P])
+check("a short day at the old level doesn't end the spell; the full day after it does", fl(*[ok] * 8, dead, (1, -140), ok, n=[720] * 9 + [100, 720]), [P] * 7 + [F] * 2 + [U, P])
 check("a short day still down, or one without a reading, doesn't end it", fl(*[ok] * 8, dead, (1, -170), (np.nan, np.nan), dead, ok, ok, n=[720] * 9 + [100, 0] + [720] * 3), [P] * 7 + [F, F, U, U, F, F, P])
 t = np.arange(12 * 720) * 120
 x = rng.normal(-140, 3, len(t))
@@ -83,6 +88,10 @@ check("own value; between two good; own bad; the next is bad but 20 h off; after
 check("where the 24-hour rule was needed", far.tolist(), [False, True, False, True, True, True, False, True])
 check("the edges: 1 s passes, 24 h counts, a second more doesn't", (H.clock(np.array([0]), np.array([0]), np.array([-1.]))[0].tolist(), H.clock(np.array([H.DAY]), np.array([0, 2 * H.DAY]), np.array([0., 0]))[0].tolist(),
       H.clock(np.array([H.DAY + 1]), np.array([0, 2 * H.DAY]), np.array([0., 0]))[0].tolist()), ([P], [P], [U]))
+check("the later value begins its hour after the cycle: at 1 h it could hold the cycle's own decode", [H.clock(np.array([1000]), np.array([0, 1000 + x]), np.array([0., 0]))[0].tolist() for x in (120, 3600, 3601)], [[U], [U], [P]])
+e_ = H.epoch(H.END)
+check("nothing from after the training end is used", [H.clock(np.array([e_ - 7200]), np.array([e_ - 9000, e_ + x]), np.array([0., 0]))[0].tolist() for x in (-120, 0)], [[P], [U]])
+check("6 hours in place of 24", H.clock(np.array([10 * h]), np.array([3 * h, 12 * h]), np.array([0., 0]), 6 * h)[0].tolist(), [U])
 check("a receiver with no value at all", H.clock(c, T, off * np.nan)[0].tolist(), [U] * 8)
 
 # ---- overload ----
@@ -155,12 +164,15 @@ with tempfile.TemporaryDirectory() as d:
     check("the dead one passes to the day before it died: 1 to 4 November", nov["2"], [4 * 720, full])
     check("RX888 stuck at 0, and a receiver not known to be one or not, are unknown", (x["overload_unknown"], x["receivers"], x["receivers_passing"], x["receivers_passing_with_unknown_overload"]), (2 * full, 6, 4, 6))
     check("without the overload rule the 15 cycles come back, and the two receivers", x["pass_without_overload_rule"] - x["pass"], 15 + 2 * (full - 1))
-    check("quiet hours aren't lost", (x["clock_fail"], x["clock_unknown"], x["clock_by_24_hour_rule"]), (0, 0, 15 * 100))
+    check("quiet hours aren't lost", (x["clock_fail"], x["clock_unknown"], x["clock_stand_in"], x["clock_stand_in_passed"]), (0, 0, 15 * 100, 15 * 100))
     ten = c["109 main 202511"]
     check("a band never decoded is unknown on schedule, and only that", (ten["schedule_unknown"], ten["schedule_alone"], ten["pass"]), (full, full, 0))
     check("overload while stuck, by kind", {k: v["every_cycle_unknown"] for k, v in res["overload_while_the_count_was_stuck"].items()}, {"rx888": 1, "other": 0, "not_known": 1})
     check("one band's bad clock counts on the other, where it has none", (c["103 main 202510"]["clock_fail"], c["109 main 202510"]["clock_fail"]), (1, 1))
     check("by solar hour adds up", {k: int(np.sum(v)) for k, v in res["overload_by_solar_hour_pass_fail_unknown"].items()}, {"103 not_known": n * 720, "103 other": 4 * n * 720, "103 rx888": n * 720, "109 other": n * 720})
+    g = dict(zip(res["by_solar_hour_rows"], res["by_solar_hour"]["103 main 202511"]))
+    check("the losses add up by solar hour and by combination", (sum(g["cycles"]), sum(g["pass"]), sum(g["overload_unknown"]), sum(x["lost_by_combination"].values())), (x["cycles"], x["pass"], x["overload_unknown"], x["cycles"] - x["pass"]))
+    check("floor days under three limits", res["floor_days_failed_by_spread_limit"]["103 main"], {"2 dB": 11, "3 dB": 11, "4 dB": 11, "days": 6 * n})
     who = res["overload_by_receiver"]
     check("overload by receiver: known, and all unknown isn't none", (who[1]["share_of_the_known"], who[3]["share_of_the_known"], who[3]["pass_fail_unknown"]), (round(1 / 720, 4), None, [0, 0, n * 720]))
     check("part months are named", res["part_months"], {"2025-10": "2025-10-17 to 2025-10-31", "2025-11": "2025-11-01 to 2025-11-15"})
