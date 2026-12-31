@@ -61,6 +61,7 @@ check("dead for 90 days stays failed, though its baseline is over 60 days old", 
 check("dead for 90 days with short days in it", fl(*[ok] * 10, *[dead] * 90, ok, n=[720] * 10 + [720] * 40 + [100] + [720] * 49 + [720]), [P] * 9 + [F] * 41 + [U] + [F] * 50)
 check("a spell can't start against days over 60 days old", (fl(*[ok] * 8, dead, at=[*range(8), 61])[-1], fl(*[ok] * 8, dead, at=[*range(8), 62])[-1]), (F, U))
 check("six days left after a spell are too few to judge the next even day", fl(*[ok] * 7, (1, -170), ok, (1, -140)), [P] * 6 + [F] * 3 + [U])
+check("spells a day apart don't use up the baseline", fl(*[ok] * 8, *[dead, ok] * 3), [P] * 7 + [F] * 7)
 check("a second spell is judged afresh", fl(*[ok] * 9, dead, ok, ok, dead, ok, ok), [P] * 8 + [F] * 3 + [F, F, F, P])
 check("no reading at all is unknown", fl(ok, (np.nan, np.nan), n=[720, 0]), [P, U])
 check("7 days, then dead: taking out the edge day doesn't end the spell", fl(*[ok] * 7, *[(1, -170)] * 3, ok), [P] * 6 + [F] * 5)

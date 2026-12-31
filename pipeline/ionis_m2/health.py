@@ -76,7 +76,8 @@ def floor(day, spread, middle, n, limit=SPREAD):
             state[k] = FAIL
             if held is None and k and day[k - 1] == day[k] - 1 and n[k - 1] >= READINGS:
                 state[k - 1] = FAIL
-                base.pop()                                              # a full day outside a spell is always the last one in
+                if base[-1][0] == day[k - 1]:                           # the day after another spell never went in
+                    base.pop()
             held, last = ref, day[k]
             continue
         if held is not None:
