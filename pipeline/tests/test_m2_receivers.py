@@ -3,6 +3,7 @@
 Run from pipeline/:  uv run python tests/test_m2_receivers.py      (IONIS_TEST_CH_PORT: also the reads, against a scratch server)
 """
 
+import contextlib
 import datetime as dt
 import io
 import json
@@ -194,10 +195,14 @@ def month(d, days=31, cycles=720, bands=(103, 105, 107), **over):
 
 dec = lambda d, days=31, bands=(103, 105, 107): [(d, b, T0 // DAY + i) for b in bands for i in range(days)]
 noise = np.concatenate([month(1), month(2, days=24), month(3, cycles=647), month(4, c2=np.nan), month(5), month(6, bands=(103, 105)), month(7), month(8, days=25, cycles=648), month(9, eu=1)])
-decodes = sum((dec(d) for d in (1, 2, 3, 4, 6, 8, 9)), []) + dec(5, days=24) + dec(7)
-check("only receivers with the days, the cycles, both levels, all bands, decodes and a locator", sorted(R.eligible(noise, decodes, {1, 2, 3, 4, 5, 6, 8, 9})), [1, 8])
+decodes = set(sum((dec(d) for d in (1, 2, 3, 4, 6, 8, 9)), []) + dec(5, days=24) + dec(7))
+FIRST = (list(R.BANDS), 25, 648)
+n = R.day_counts(noise)
+check("only receivers with the days, the cycles, both levels, all bands, decodes and a locator", sorted(R.eligible(n, decodes, {1, 2, 3, 4, 5, 6, 8, 9}, *FIRST)), [1, 8])
+check("a band on its own keeps the one that lacks 20 m", [sorted(R.eligible(n, decodes, {1, 6}, [b], 25, 648)) for b in R.BANDS], [[1, 6], [1, 6], [1]])
+check("20 days, and then 80 % of a day", [sorted(R.eligible(n, decodes, {1, 2, 3, 5, 8}, [103], *x)) for x in ((25, 648), (20, 648), (20, 576))], [[1, 8], [1, 2, 5, 8], [1, 2, 3, 5, 8]])
 twice = month(1, cycles=400)
-check("two rows in a cycle count once", R.eligible(np.concatenate([twice, twice]), dec(1), {1}), set())
+check("two rows in a cycle count once", R.eligible(R.day_counts(np.concatenate([twice, twice])), set(dec(1)), {1}, *FIRST), set())
 where = {d: "rural" if d % 2 else "suburban" for d in range(1, 61)}
 where[61] = "city"
 c = R.choose(where, where, {d: (d - 1) // 2 for d in where})
@@ -205,7 +210,47 @@ order = sorted(where, key=lambda d: __import__("hashlib").sha256(str(d).encode()
 check("one per group, whatever the class", len({(d - 1) // 2 for v in c.values() for d in v}), sum(map(len, c.values())))
 check("the hash decides, not the order given", (R.choose(list(reversed(list(where))), where, {d: d for d in where}), R.choose(where, where, {d: d for d in where})["rural"]),
       (R.choose(where, where, {d: d for d in where}), [d for d in order if where[d] == "rural"][:10]))
-refused("too few of one class", lambda: R.choose(range(1, 9), {d: "rural" for d in range(1, 9)}, {d: d for d in range(1, 9)}), "0 suburban")
+first, second = sorted((1, 2), key=lambda d: __import__("hashlib").sha256(str(d).encode()).hexdigest())
+check("a station with both kinds counts once, for its first receiver's", R.choose([1, 2], {first: "suburban", second: "rural"}, {1: 5, 2: 5}), {"rural": [], "suburban": [first]})
+
+# ---- the ladder: from the kept files alone, for each rung it can end on ----
+import duckdb  # noqa: E402
+
+
+def kept(folder, per_band):
+    """What `run` or `places` leaves, for 20 receivers at 20 stations, 1-10 rural and 11-20 suburban. `per_band` gives (days, cycles) by receiver and band."""
+    folder.mkdir()
+    np.save(folder / "noise.npy", np.concatenate([month(d, *per_band(d, b), bands=(b,)) for d in range(1, 21) for b in R.BANDS]))
+    (folder / "places.json").write_text(json.dumps({"where": {d: "rural" if d <= 10 else "suburban" for d in range(1, 21)}, "group": {d: d for d in range(1, 21)},
+                                                    "longitude": {d: 0.0 for d in range(1, 21)}, "ka9q": [3]}))
+    db = duckdb.connect()
+    db.execute("SET TimeZone = 'UTC'")
+    db.execute(f"CREATE TABLE x AS SELECT d::UINTEGER AS rx_device, b AS band, to_timestamp({T0} + 7200 * n) AS cycle, 'decoded' AS state, 'WSPR-2' AS mode, (7 + t)::UINTEGER AS tx_code, 'FN31' AS tx_grid,"
+               " (-10 - (n + t) % 7)::TINYINT AS snr, 23::TINYINT AS tx_power_dbm, 0.1::DOUBLE AS dt_recent_median"
+               " FROM range(1, 21) r(d), range(372) q(n), range(6) u(t), (SELECT unnest([103, 105, 107]) AS b)")
+    return db
+
+
+def end(name, per_band):
+    db = kept(D / name, per_band)
+    try:
+        R.select(D / name, db)
+        res = R.analyse(D / name)
+        return res["ladder"]["used"], res["receivers_on_both_80_and_40_m"], [len(res["bands"][b]["receivers"]) for b in R.BANDS.values()]
+    except R.Refused as e:
+        return str(e)[:6], sorted(p.name for p in (D / name).iterdir())
+    finally:
+        db.close()
+
+
+whole, none = (31, 720), (3, 720)
+check("ends at A: 80 and 40 m each have 8 of each, all three bands together don't", end("la", lambda d, b: whole if b == 103 or (b == 105 and d % 10 != 1) or d == 1 else none), ("A", 19, [20, 19, 1]))
+check("ends at B", end("lb", lambda d, b: whole if b == 103 else (20, 648)), ("B", 20, [20, 20, 20]))
+check("ends at C", end("lc", lambda d, b: (22, 576)), ("C", 20, [20, 20, 20]))
+check("ends at D: 7 suburban stations on 40 m alone, and nothing is measured", end("ld", lambda d, b: whole if b != 105 or d <= 17 else none), ("rung D", ["ladder.json", "noise.npy", "places.json"]))
+check("a later rung isn't used when an earlier one does", json.loads((D / "la/ladder.json").read_text())["used"], "A")
+check("every rung is reported, those not used too", {k: v["chosen"]["40 m"]["suburban"] for k, v in json.loads((D / "ld/ladder.json").read_text())["rungs"].items()}, {"first": 7, "A": 7, "B": 7, "C": 7})
+check("the RX888 flag comes through", json.loads((D / "lb/chosen.json").read_text())["ka9q"], [3])
 
 # ---- the clock ----
 d, h = R.solar([T0 + 12 * 3600 - 60], 0.0)
@@ -283,7 +328,6 @@ check("RX888 receivers are counted apart", (q["ka9q_receivers"], q["overload_ka9
 # ---- all of it, against a scratch server and a small extract ----
 if os.environ.get("IONIS_TEST_CH_PORT"):
     import clickhouse_connect
-    import duckdb
     from ionis_eval import splits
     from ionis_extract import guard
     port = int(os.environ["IONIS_TEST_CH_PORT"])
@@ -356,17 +400,44 @@ if os.environ.get("IONIS_TEST_CH_PORT"):
         good = extract(range(1, 24))
         go(good, "run")
         rep = json.loads((D / "run/reads.json").read_text())
+        select = lambda sha: R.main(["select", str(D / "run"), "--extract", str(root), "--extract-sha256", sha])
+        select(good)
         check("the sealed receiver is read, and dropped", (rep["receivers"]["sealed"], rep["noise"]["receiver_not_used"], rep["noise"]["kept"]), (1, 31 * 720 * 3, 23 * 31 * 720 * 3))
         check("a name over 64 characters, of a site or a receiver, is nobody's", (rep["noise"]["unknown_receiver"] + rep["noise"]["no_device_for_square"], {600, 601} & set(np.load(D / "run/noise.npy")["device"].tolist())), (2, set()))
         check("the sealed copy is gone", [p.name for p in D.glob("sealed*")], [])
         check("the extract it proved is recorded", rep["extract"]["sha256"], good)
         refused_exit("select takes only that extract", ["select", str(D / "run"), "--extract", str(root), "--extract-sha256", "0" * 64], "STOPPED: not the extract")
         before = (D / "run/snr.npy").read_bytes()
-        R.main(["select", str(D / "run"), "--extract", str(root), "--extract-sha256", good])
+        select(good)
         check("select gives the same again", (D / "run/snr.npy").read_bytes() == before, True)
         check("no name, and no sealed device, in anything kept", any(name(i).encode() in p.read_bytes() for p in (D / "run").iterdir() for i in range(1, 25)) or 524 in np.load(D / "run/noise.npy")["device"], False)
-        check("both kinds of place are found", (rep["eligible"]["rural"], rep["eligible"]["suburban"]), (12, 11))
+        kinds = list(json.loads((D / "run/places.json").read_text())["where"].values())
+        check("both kinds of place are found", (kinds.count("rural"), kinds.count("suburban")), (12, 11))
         res = R.analyse(D / "run")
+        check("a rule that all three bands would meet is still taken from the ladder", (res["ladder"]["used"], res["ladder"]["rungs"]["first"]["chosen"]["80 m"]), ("A", {"rural": 10, "suburban": 10}))
+
+        # the places again, from the first run's noise file: the server still serves the sealed receiver and two the file lacks
+        first = (D / "run/places.json").read_bytes()
+        def again(sha=None):
+            R.NOISE_SHA256 = sha or manifest.sha256_file(D / "run/noise.npy")
+            q = guard.Guard(clickhouse_connect.get_client(host="127.0.0.1", port=port), "m2-test", dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10), R.LIMITS, D / "STOP", memory_floor=0)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    R.places(q, D / "land.tif", D / "run")
+                return said.getvalue()
+            finally:
+                q.close()
+
+        refused("places already kept aren't replaced", again, "already there")
+        (D / "run/places.json").unlink()
+        refused("another noise file stops it", lambda: again("0" * 64), "not the noise file")
+        said = again()
+        now, was = json.loads((D / "run/places.json").read_text()), json.loads(first)
+        check("the places come back the same", {k: now[k] == was[k] for k in ("where", "longitude", "group")}, {"where": True, "longitude": True, "group": True})
+        check("the sealed receiver is in no count and no file", (said, "524" in json.dumps(now)), ("receivers with a place 23 station groups 23 RX888 7\n", False))
+        check("nor any name", any(name(i) in json.dumps(now) + said for i in range(1, 25)), False)
+        select(good)
+        check("and the same receivers are chosen from them", R.analyse(D / "run") == res, True)
         b80 = res["bands"]["80 m"]
         check("a 16 dB rural cycle is confirmed and a 4 dB suburb differs", (b80["rms"]["rural_swing_10_db"], round(b80["rms"]["rural_swing_median_and_interval_db"][0]), b80["rms"]["suburban_differs"]), ("confirmed", 16, "confirmed"))
         check("levels that are missing on the server arrive missing", int(np.isnan(np.load(D / "run/noise.npy")["c2"]).sum()), 23 * 3 * math.ceil(31 * 720 / 50))

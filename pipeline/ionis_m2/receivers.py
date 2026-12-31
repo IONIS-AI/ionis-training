@@ -3,19 +3,23 @@
 Does a receiver's noise follow the daily cycle DC1 expects, at rural and at suburban sites, and does its SNR on its own paths move with it?
 One month, October 2025, on 80 (main segment), 40 and 20 m, for receivers chosen by rule.
 
-    run      three reads on the server, then the month from the extract; chooses the receivers; writes the kept rows
-    select   the choice and their signals again from what `run` kept, if it stopped there; no server
+    run      three reads on the server, then the proof that October's part of the extract holds nothing sealed; writes the kept rows and places
+    places   the registry and locator reads alone, for the receivers of the first run's noise file, which kept too few places
+    select   the choice, by the ladder below, and the chosen receivers' signals from the extract; no server
     analyse  the curves, the judgements and October's distributions for the DC4 limits, from the kept rows alone
 
 **Sealed stations and paths.** A sealed receiver's rows go as they arrive. The extract was built without sealed stations and paths; `run`
 proves that again for what it takes from it, and stops if one is there. Nothing kept names a station: receivers are device numbers.
 
 **Decided before any data was read:**
-- Eligible: on each of the three bands, on 25 days or more, both noise levels in 648 or more of the 720 cycles and a WSPR-2 decode; exactly
-  one locator reported all month, of 6 characters.
+- Eligible, first rule: on each of the three bands, on 25 days or more, both noise levels in 648 or more of the 720 cycles and a WSPR-2 decode; exactly
+  one locator reported all month, of 6 characters. It gave 2 suburban stations, and the run stopped before any level was looked at.
+- The ladder, fixed then and before any further count: A, each band on its own; B, A with 20 days; C, B with 576 cycles. The first whose choice has 8 or
+  more of each class on both 80 and 40 m is the rule; if none has, stop. Every rung's count is reported.
 - Place: the settlement grid's land cells whose centres lie in that locator. Rural if 90 % or more are classes 11-13; suburban if 50 % or more
   are 21-30 and under 50 % are 30; otherwise not used.
-- Chosen: 10 of each, in order of the SHA-256 of the device number, one per station group. Fewer than 8 of either stops the run.
+- Chosen: 10 of each, in order of the SHA-256 of the device number, one per station group. The bands may rest on
+  different receivers, so they aren't compared as if they were the same stations.
 - Clock: the receiver's local apparent solar time, for noise and SNR alike.
 - Noise curve: each solar hour's median, from 100 values or more, less the receiver's own month median. Swing: highest hour less lowest, and only
   where all 24 hours have a value: a missing hour could hold the peak. rms_level decides.
@@ -68,7 +72,10 @@ TOO_LONG = b"\x01"                      # what a name over 64 characters arrives
 COLS = ("toUnixTimestamp(time), toFixedString(if(length(rx_sign) > 64, char(1), rx_sign), 64), toFixedString(if(length(rx_id) > 64, char(1), rx_id), 64), toFixedString(ifNull(toString(rx_grid), ''), 4), band,"
         " toUInt8(segment = 'eu'), toFloat32(ifNull(rms_level, nan)), toFloat32(ifNull(c2_level, nan)), ifNull(toInt64(ov), -1), toUInt8(off_grid)")
 PER_HOUR = 100                                                    # noise values a solar hour needs to have a median
-MIN_DAYS, MIN_CYCLES, PER_CLASS, FEWEST = 25, 648, 10, 8
+PER_CLASS, FEWEST = 10, 8
+FIRST_RULE = ("first", False, 25, 648)                            # name, each band on its own, days, cycles of a day
+LADDER = (("A", True, 25, 648), ("B", True, 20, 648), ("C", True, 20, 576))
+NOISE_SHA256 = "7b27917b1379071bca577e17e7335c5754633ffec9a8fd56df9fbbba298cd4a7"     # the first run's noise file: usable receivers only
 DRAWS, SHUFFLES, SEED = 10_000, 10_000, 28
 RURAL, BUILT, CITY = (11, 12, 13), (21, 22, 23, 30), 30
 _LOC6 = re.compile(r"[A-R]{2}[0-9]{2}[A-X]{2}")
@@ -278,20 +285,26 @@ def extract_db(files):
 
 # ---- choosing ----
 
-def eligible(noise, decodes, located):
-    """The devices that meet the rule. `decodes`: (device, band, day since 1970) with a WSPR-2 decode; `located`: devices with one 6-character locator."""
+def day_counts(noise):
+    """{(device, band): {day since 1970: the cycles with both levels}}, main segment."""
     r = noise[(noise["eu"] == 0) & np.isfinite(noise["rms"]) & np.isfinite(noise["c2"])]
     k = np.unique(np.stack([r["device"].astype("i8"), r["band"].astype("i8"), r["time"].astype("i8") // 120], 1), axis=0)
     days, n = np.unique(np.stack([k[:, 0], k[:, 1], k[:, 2] // 720], 1), axis=0, return_counts=True)
-    decoded, count = {tuple(map(int, d)) for d in decodes}, {}
-    for row, c in zip(days.tolist(), n.tolist()):
-        if c >= MIN_CYCLES and tuple(row) in decoded:
-            count[row[0], row[1]] = count.get((row[0], row[1]), 0) + 1
-    return {d for d in located if all(count.get((d, b), 0) >= MIN_DAYS for b in BANDS)}
+    out = {}
+    for (d, b, day), c in zip(days.tolist(), n.tolist()):
+        out.setdefault((d, b), {})[day] = c
+    return out
+
+
+def eligible(counts, decodes, located, bands, days, cycles):
+    """The devices with, on every one of `bands`, `days` days of `cycles` noise cycles and a WSPR-2 decode. `counts` is day_counts', `decodes`
+    a set of (device, band, day since 1970), `located` the devices with one 6-character locator."""
+    good = lambda d, b: sum(n >= cycles and (d, b, day) in decodes for day, n in counts.get((d, b), {}).items())
+    return {d for d in located if all(good(d, b) >= days for b in bands)}
 
 
 def choose(devices, where, group):
-    """{class: [device, ...]}: 10 each by the hash of the device number, one per station group."""
+    """{class: [device, ...]}: up to 10 each by the hash of the device number, one per station group."""
     out = {"rural": [], "suburban": []}
     used = set()
     for d in sorted(devices, key=lambda d: hashlib.sha256(str(d).encode()).hexdigest()):
@@ -299,10 +312,18 @@ def choose(devices, where, group):
         if c in out and len(out[c]) < PER_CLASS and group[d] not in used:
             out[c].append(d)
             used.add(group[d])
-    for c, v in out.items():
-        if len(v) < FEWEST:
-            raise Refused(f"only {len(v)} {c} receivers: stop and bring it back")
     return out
+
+
+def climb(counts, decodes, where, group):
+    """(the rung used or None, {band: {class: [device, ...]}}, every rung's counts). The first rule is counted beside the ladder, never used."""
+    report, used, chosen = {}, None, None
+    for name, alone, days, cycles in (FIRST_RULE, *LADDER):
+        got = {b: choose(eligible(counts, decodes, where, [b] if alone else list(BANDS), days, cycles), where, group) for b in BANDS}
+        report[name] = {"each_band_alone": alone, "days": days, "cycles": cycles, "chosen": {BANDS[b]: {c: len(v) for c, v in x.items()} for b, x in got.items()}}
+        if used is None and alone and all(len(v) >= FEWEST for b in DECIDING for v in got[b].values()):
+            used, chosen = name, got
+    return used, chosen, report
 
 
 def forget(spec):
@@ -327,8 +348,7 @@ def run(client, spec, grid_path, extract, extract_sha, out):
 
 
 def _run(client, spec, grid_path, extract, extract_sha, out):
-    from ionis_eval import grouping
-    from ionis_extract import exclusion, sealed_coverage
+    from ionis_extract import exclusion
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     guard.required(client)
     if manifest.sha256_file(grid_path) != GRID_SHA256:
@@ -336,18 +356,11 @@ def _run(client, spec, grid_path, extract, extract_sha, out):
     files = month_files(extract, extract_sha)
     out, report = Path(out), {}
     out.mkdir(mode=0o700)
-    clear()
-    client.before("the registry", out)
-    v = {"version": 2}
-    rows = client.query(sealed_coverage.SITES, parameters=v).result_rows
-    sites = [{"site_id": int(r[0]), "callsign": r[1], "square": r[2], "locators": list(r[3] or []), "status": r[4]} for r in rows]
-    group = grouping.build_groups(sites)["group"]
-    calls, square = {s["site_id"]: s["callsign"] for s in sites}, {s["site_id"]: s["square"] for s in sites}
+    sites, group, calls, square = registry(client, out)
     s = exclusion.Sealed(str(spec), group, calls, 28)
     forget(spec)
     print(f"registry: {len(sites):,} sites; sealed copy deleted", flush=True)
-    clear()
-    listed = client.query("SELECT device_id, site_id, rx_sign, rx_id FROM station.device WHERE registry_version = {version:UInt32}", parameters=v).result_rows
+    listed = devices(client)
     device = {(sign, rx, square[site]): int(d) for d, site, sign, rx in listed}
     if len(device) != len(listed) or 0 in device.values():
         raise Refused("two devices share a name and square, or one is numbered 0")
@@ -357,31 +370,76 @@ def _run(client, spec, grid_path, extract, extract_sha, out):
     report["receivers"] = {"registry_version": 2, "sites": len(sites), "devices": len(listed), "sealed": len(sealed), "unreadable_name": len(unreadable)}
     report["sealed"] = {"spec_sha256": s.checksum, "decides_by_sha256": s.fingerprint()}
 
-    clear()
-    client.before("the locators", out)
-    locators = one_locator(client.query(f"SELECT site, receiver, rx_loc FROM wspr.wsprdaemon_noise WHERE {_month('time')} GROUP BY site, receiver, rx_loc").result_rows)
-    at = {device[sign, rx, loc[:4]]: loc for (sign, rx), loc in locators.items() if device.get((sign, rx, loc[:4])) in usable}
+    at = locators(client, device, usable, out)
     report["receivers"]["one_6_character_locator"] = len(at)
     noise, report["noise"] = fetch(client, device, usable, out)
     client.close()
     print(report, flush=True)
 
     db = extract_db(files)
-    decodes = db.execute("SELECT DISTINCT rx_device, band, epoch(cycle)::BIGINT // 86400 FROM x WHERE state = 'decoded' AND mode = 'WSPR-2'").fetchall()
     report["extract"] = {"sha256": extract_sha, **prove(db, s, calls, sealed, set(device.values()))}
-    fit = eligible(noise, decodes, set(at))
-    grid = Grid(grid_path)
-    where = {d: place(grid.cells(*locator_box(at[d]))) for d in fit}
-    report["eligible"] = {"receivers": len(fit), **{c: sum(w == c for w in where.values()) for c in ("rural", "suburban", "city", "mixed", "no land")}}
-    site_of = {int(d): site for d, site, *_ in listed}
-    number = {g: i for i, g in enumerate(sorted({group[site_of[d]] for d in fit}))}          # a group's name is a callsign: kept as a number
-    np.save(out / "noise.npy", noise)
-    (out / "eligible.json").write_text(json.dumps({"where": where, "group": {d: number[group[site_of[d]]] for d in fit}, "longitude": {d: locator_centre(at[d])[1] for d in fit},
-                                                   "ka9q": sorted(int(d) for d, _, _, rx in listed if rx.startswith(KA9Q) and int(d) in usable)}))
-    (out / "reads.json").write_text(json.dumps(report, indent=1))
-    print(report["extract"], report["eligible"], flush=True)
-    select(out, db)
     db.close()
+    np.save(out / "noise.npy", noise)
+    heard = set(np.unique(noise["device"]).tolist())                               # usable receivers with a noise row, as `places` takes them
+    keep_places(out, {d: loc for d, loc in at.items() if d in heard}, Grid(grid_path), {int(d): group[site] for d, site, *_ in listed if int(d) in heard},
+                {int(d) for d, _, _, rx in listed if rx.startswith(KA9Q) and int(d) in heard})
+    (out / "reads.json").write_text(json.dumps(report, indent=1))
+    print(report["extract"], flush=True)
+
+
+def registry(client, out):
+    """(sites, {site: group}, {site: callsign}, {site: square}) of registry version 2."""
+    from ionis_eval import grouping
+    from ionis_extract import sealed_coverage
+    clear()
+    client.before("the registry", out)
+    rows = client.query(sealed_coverage.SITES, parameters={"version": 2}).result_rows
+    sites = [{"site_id": int(r[0]), "callsign": r[1], "square": r[2], "locators": list(r[3] or []), "status": r[4]} for r in rows]
+    return sites, grouping.build_groups(sites)["group"], {s["site_id"]: s["callsign"] for s in sites}, {s["site_id"]: s["square"] for s in sites}
+
+
+def devices(client):
+    clear()
+    return client.query("SELECT device_id, site_id, rx_sign, rx_id FROM station.device WHERE registry_version = {version:UInt32}", parameters={"version": 2}).result_rows
+
+
+def locators(client, device, usable, out):
+    """{device: its one 6-character locator} of the usable ones; every other row is dropped here."""
+    clear()
+    client.before("the locators", out)
+    got = one_locator(client.query(f"SELECT site, receiver, rx_loc FROM wspr.wsprdaemon_noise WHERE {_month('time')} GROUP BY site, receiver, rx_loc").result_rows)
+    return {device[sign, rx, loc[:4]]: loc for (sign, rx), loc in got.items() if device.get((sign, rx, loc[:4])) in usable}
+
+
+def keep_places(out, at, grid, group, ka9q):
+    """Write what every later step needs of the usable receivers: class, station group and longitude where there is one locator, and which are RX888s."""
+    number = {g: i for i, g in enumerate(sorted({group[d] for d in at}))}          # a group's name is a callsign: kept as a number
+    where = {d: place(grid.cells(*locator_box(loc))) for d, loc in at.items()}
+    (out / "places.json").write_text(json.dumps({"where": where, "group": {d: number[group[d]] for d in at}, "longitude": {d: locator_centre(loc)[1] for d, loc in at.items()}, "ka9q": sorted(ka9q)}))
+    print("receivers with a place", len(at), "station groups", len(number), "RX888", len(ka9q), flush=True)
+
+
+def places(client, grid_path, out):
+    """The registry and locator reads again, for the receivers in the first run's noise file. That file holds none that is sealed, so a receiver in it
+    is usable and any other is dropped before anything is counted, printed or written."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    guard.required(client)
+    out = Path(out)
+    if manifest.sha256_file(grid_path) != GRID_SHA256:
+        raise Refused("not the settlement grid the plan names")
+    if manifest.sha256_file(out / "noise.npy") != NOISE_SHA256:
+        raise Refused("not the noise file of the first run")
+    if (out / "places.json").exists():
+        raise Refused("the places are already there")
+    usable = set(np.unique(np.load(out / "noise.npy")["device"]).tolist())
+    _, group, _, square = registry(client, out)
+    listed = [r for r in devices(client) if int(r[0]) in usable]
+    device = {(sign, rx, square[site]): int(d) for d, site, sign, rx in listed}
+    if len(device) != len(usable):
+        raise Refused(f"{len(usable)} receivers in the noise file, {len(device)} of them in the registry")
+    at = locators(client, device, usable, out)
+    client.close()
+    keep_places(out, at, Grid(grid_path), {int(d): group[site] for d, site, *_ in listed}, {int(d) for d, _, _, rx in listed if rx.startswith(KA9Q)})
 
 
 def prove(db, s, calls, sealed, listed):
@@ -404,10 +462,17 @@ def splits_code(a, b):
 
 
 def select(out, db):
-    """Choose the receivers from what `run` kept, and take their decoded signals from the extract. No server, no sealed list."""
-    e = json.loads((out / "eligible.json").read_text())
-    chosen = choose([int(d) for d in e["where"]], {int(d): w for d, w in e["where"].items()}, {int(d): g for d, g in e["group"].items()})
-    ids = ", ".join(str(d) for v in chosen.values() for d in v)
+    """Choose the receivers from what was kept, by the ladder, and take their decoded signals from the extract. No server, no sealed list."""
+    e = json.loads((out / "places.json").read_text())
+    decodes = {tuple(map(int, r)) for r in db.execute("SELECT DISTINCT rx_device, band, epoch(cycle)::BIGINT // 86400 FROM x WHERE state = 'decoded' AND mode = 'WSPR-2'").fetchall()}
+    by_device = lambda name: {int(d): v for d, v in e[name].items()}
+    used, chosen, ladder = climb(day_counts(np.load(out / "noise.npy")), decodes, by_device("where"), by_device("group"))
+    (out / "ladder.json").write_text(json.dumps({"used": used, "rungs": ladder}, indent=1))
+    print("ladder", json.dumps(ladder), "used", used, flush=True)
+    if used is None:
+        raise Refused(f"rung D: no rung has {FEWEST} stations of each class on both bands")
+    every = sorted({d for x in chosen.values() for v in x.values() for d in v})
+    ids = ", ".join(map(str, every))
     db.execute(f"CREATE TEMP TABLE got AS SELECT rx_device AS device, band, epoch(cycle)::BIGINT AS time, tx_code, ifNull(tx_grid, '') AS g, snr::DOUBLE - tx_power_dbm AS snr"
                f" FROM x WHERE state = 'decoded' AND mode = 'WSPR-2' AND rx_device IN ({ids}) AND snr IS NOT NULL AND tx_power_dbm IS NOT NULL")
     got = db.execute("SELECT device, band, time, dense_rank() OVER (ORDER BY tx_code, g) AS path, snr FROM got ORDER BY device, band, time, path, snr").fetchnumpy()
@@ -418,9 +483,9 @@ def select(out, db):
     dtq = db.execute("SELECT band, quantile_cont(m, [0.001, 0.01, 0.05, 0.5, 0.95, 0.99, 0.999]), count(*), count(*) FILTER (m IS NULL), avg((abs(m) > 1)::INT)"
                      " FROM (SELECT band, rx_device, cycle, any_value(dt_recent_median) AS m FROM x GROUP BY ALL) GROUP BY band ORDER BY band").fetchall()
     (out / "chosen.json").write_text(json.dumps({
-        "chosen": chosen, "longitude": {d: e["longitude"][str(d)] for v in chosen.values() for d in v}, "ka9q": e["ka9q"], "decodes": len(kept),
+        "rung": used, "chosen": chosen, "longitude": {d: e["longitude"][str(d)] for d in every}, "ka9q": e["ka9q"], "decodes": len(kept),
         "dt_recent_median": {BANDS[b]: {"quantiles_0.1_1_5_50_95_99_99.9": q, "receiver_cycles": n, "missing": k, "share_beyond_1_s": f} for b, q, n, k, f in dtq}}))
-    print("chosen", {c: len(v) for c, v in chosen.items()}, "decodes", len(kept), flush=True)
+    print("chosen on any band", len(every), "decodes", len(kept), flush=True)
 
 
 # ---- measuring ----
@@ -574,12 +639,14 @@ def analyse(out):
     noise, snr, c = np.load(out / "noise.npy"), np.load(out / "snr.npy"), json.loads((out / "chosen.json").read_text())
     clean = lambda v: [round(float(x), 3) if np.isfinite(x) else None for x in v]
     num = lambda x: round(float(x), 4) if np.isfinite(x) else None
-    result = {"decided": re.sub(r"\s+", " ", __doc__.split("**Decided before any data was read:**")[1]).strip(), "month": str(FIRST)[:7], "bands": {}}
+    result = {"decided": re.sub(r"\s+", " ", __doc__.split("**Decided before any data was read:**")[1]).strip(), "month": str(FIRST)[:7], "ladder": json.loads((out / "ladder.json").read_text()), "bands": {}}
+    on = {b: {d for v in c["chosen"][str(b)].values() for d in v} for b in BANDS}
+    result["receivers_on_both_80_and_40_m"] = len(on[103] & on[105])
     p = {m: {} for m in ("rms", "c2")}
     for b, name in BANDS.items():
         per, curves = [], {m: {"rural": [], "suburban": []} for m in p}
         exact = {m: {"rural": [], "suburban": [], "slope": []} for m in p}                   # judged unrounded
-        for cls, ids in c["chosen"].items():
+        for cls, ids in c["chosen"][str(b)].items():
             for d in ids:
                 n = noise[(noise["device"] == d) & (noise["band"] == b) & (noise["eu"] == 0)]
                 s = snr[(snr["device"] == d) & (snr["band"] == b)]
@@ -620,7 +687,7 @@ def analyse(out):
 def main(argv=None):
     import argparse
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("step", choices=["run", "select", "analyse"])
+    p.add_argument("step", choices=["run", "places", "select", "analyse"])
     p.add_argument("out")
     for a in ("--sealed", "--host", "--end", "--grid", "--extract", "--extract-sha256"):
         p.add_argument(a)
@@ -636,7 +703,10 @@ def main(argv=None):
         import clickhouse_connect
         c = guard.Guard(clickhouse_connect.get_client(host=a.host, port=8123, send_receive_timeout=660), "v28-step9",
                         dt.datetime.fromisoformat(a.end), LIMITS, Path(f"{a.out}.STOP"), local_disk_floor=100 * guard.GIB)
-        run(c, a.sealed, a.grid, a.extract, a.extract_sha256, a.out)
+        if a.step == "places":
+            places(c, a.grid, a.out)
+        else:
+            run(c, a.sealed, a.grid, a.extract, a.extract_sha256, a.out)
     except Exception as e:
         raise SystemExit(told(e)) from None
     finally:
