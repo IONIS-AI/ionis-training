@@ -17,6 +17,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import resource
 from pathlib import Path
 
 import duckdb
@@ -26,7 +27,8 @@ from ionis_extract import manifest
 
 from . import receivers as R
 
-START, END = dt.date(2023, 1, 1), dt.date(2025, 11, 16)               # the training part: to 2025-11-15, both ends of a rule inside it
+START, END = dt.date(2023, 1, 16), dt.date(2025, 11, 16)              # the extract's training part, every day of it: both ends of a rule lie inside
+VERSION = 1                                                          # of what `collect` writes: a month written by another is refused
 DAY, HOUR = 86400, 3600
 RUN, SPREAD, DROP, BASE, NEED, READINGS = 30, 3.0, 6.0, 14, 7, 360
 CLOCK, STEP = 1.0, 10.0
@@ -55,41 +57,42 @@ def daily(time, rms):
 
 
 def floor(day, spread, middle, n):
-    """Each day's state. A failed day never enters the baseline, nor do the days either side of a failed spell, which are out too."""
+    """Each day's state. A failed day never enters the baseline, nor do the days either side of a failed spell, which are out too. A spell keeps the baseline it
+    began with until a day shows recovery: 3 dB of spread or more, or a level back within 6 dB."""
     state, base = np.zeros(len(day), "i8"), []                          # base: (day, median) of days that count as normal
-    failing = False
+    judged, held, last = False, None, None                              # 7 days once seen; the spell's baseline; the last failed day
     for k in range(len(day)):
         if not n[k]:
             state[k] = UNKNOWN
             continue
-        low = spread[k] < SPREAD
-        if n[k] < READINGS:
-            state[k] = UNKNOWN if low else PASS
-            if failing and not low:
-                state[k], failing = FAIL, False
-            continue
-        if low and len(base) >= NEED and middle[k] <= np.median([m for _, m in base[-BASE:]]) - DROP:
+        low, enough = spread[k] < SPREAD, n[k] >= READINGS
+        judged = judged or len(base) >= NEED
+        ref = held if held is not None else np.median([m for _, m in base[-BASE:]]) if judged else None
+        down = low and ref is not None and middle[k] <= ref - DROP
+        if down and enough:
             state[k] = FAIL
-            if not failing and k and day[k - 1] == day[k] - 1:
-                state[k - 1] = FAIL
-                if base and base[-1][0] == day[k - 1]:
-                    base.pop()
-            failing = True
+            if held is None:
+                held = ref
+                if k and day[k - 1] == day[k] - 1:
+                    state[k - 1] = FAIL
+                    if base[-1][0] == day[k - 1]:
+                        base.pop()
+            last = day[k]
             continue
-        if low and len(base) < NEED:
-            state[k] = UNKNOWN
-        if failing:
-            failing = False
-            if day[k - 1] == day[k] - 1:
+        if held is not None and not down:
+            held = None
+            if last == day[k] - 1:
                 state[k] = FAIL
                 continue
-        base.append((day[k], middle[k]))
+        state[k] = UNKNOWN if low and (ref is None or not enough) else PASS
+        if enough:
+            base.append((day[k], middle[k]))
     return state
 
 
 def steps(day, spread, middle, n, state):
-    """[(day, change)] where the median of up to 7 days before and after differ by 10 dB or more, 4 days or more on each side, none of them failed."""
-    k = (state == PASS) & (n >= READINGS)
+    """[(day, change)] where the median of up to 7 days before and after differ by 10 dB or more, 4 days or more on each side, all of them passed with 3 dB of spread or more."""
+    k = (state == PASS) & (n >= READINGS) & (spread >= SPREAD)
     d, m, out, last, sharp = day[k], middle[k], [], None, 0.0
     for i in range(1, len(d)):
         a, b = m[max(0, i - 7):i][d[max(0, i - 7):i] >= d[i] - 7], m[i:i + 7][d[i:i + 7] < d[i] + 7]
@@ -146,7 +149,20 @@ def months():
     d = START
     while d < END:
         yield d
-        d = (d + dt.timedelta(days=32)).replace(day=1)
+        d = (d.replace(day=1) + dt.timedelta(days=32)).replace(day=1)
+
+
+def days_of(first):
+    """The days of the training part in `first`'s month."""
+    return [str(d) for i in range((END - START).days) if ((d := START + dt.timedelta(days=i)).year, d.month) == (first.year, first.month)]
+
+
+def kept_month(name, expected=None):
+    """The note beside a month's file, if it is whole and the file is the one it was written with."""
+    note = json.loads(Path(f"{name}.json").read_text())
+    if note["version"] != VERSION or (expected and note["extract"] != expected) or note["sha256"] != manifest.sha256_file(name):
+        raise R.Refused(f"{name.stem}: written from another extract, by other code, or changed since")
+    return note
 
 
 def collect(out, root, expected, only=None):
@@ -154,41 +170,52 @@ def collect(out, root, expected, only=None):
     out.mkdir(mode=0o700, exist_ok=True)
     for first in months():
         name = out / f"{first:%Y-%m}.parquet"
-        if (only and f"{first:%Y-%m}" != only) or name.exists():
+        if only and f"{first:%Y-%m}" != only:
+            continue
+        if Path(f"{name}.json").exists():
+            kept_month(name, expected)
             continue
         files, began = month_files(root, expected, first), dt.datetime.now()
-        if not files:
-            continue
+        if [Path(f).stem for f in files] != days_of(first):
+            raise R.Refused(f"{first:%Y-%m}: the extract doesn't have every day of it")
         db = duckdb.connect()
         db.execute("SET temp_directory = ''; SET memory_limit = '24GB'; SET threads = 12; SET TimeZone = 'UTC'; SET preserve_insertion_order = false")
         part = Path(f"{name}.part")
-        # a day at a time: a cycle never spans two files
         db.execute("CREATE TABLE r (device UINTEGER, band SMALLINT, segment VARCHAR, time BIGINT, rms FLOAT, ov BIGINT, dt FLOAT, h24 BIGINT, heard BOOLEAN, square VARCHAR, differ BOOLEAN)")
-        for f in files:
+        for f in files:                                                 # a day at a time: a cycle never spans two files
             db.execute("""INSERT INTO r SELECT rx_device, band, segment::VARCHAR, epoch(cycle)::BIGINT, min(rms_level), coalesce(max(ov)::BIGINT, -1), min(dt_recent_median), coalesce(min(decodes_24h)::BIGINT, -1),
                 bool_or(state = 'decoded' AND mode = 'WSPR-2'), any_value(rx_grid)::VARCHAR, coalesce(min(rms_level) != max(rms_level) OR min(ov) != max(ov) OR min(dt_recent_median) != max(dt_recent_median), false)
                 FROM read_parquet(?) WHERE rx_device IS NOT NULL GROUP BY rx_device, band, segment, cycle""", [f])
-        n, differ = db.execute("SELECT count(*), count(*) FILTER (WHERE differ) FROM r").fetchone()
-        db.execute(f"COPY (SELECT * EXCLUDE (differ) FROM r ORDER BY device, band, segment, time) TO '{part}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 200000)")
-        db.close()
+        n, differ, lo, hi = db.execute("SELECT count(*), count(*) FILTER (WHERE differ), min(time), max(time) FROM r").fetchone()
         if differ:
             raise R.Refused(f"{first:%Y-%m}: {differ} receiver-cycles hold more than one value of the same reading")
+        if not epoch(first) <= lo <= hi < epoch(dt.date.fromisoformat(Path(files[-1]).stem)) + DAY:
+            raise R.Refused(f"{first:%Y-%m}: a cycle outside the month's days")
+        db.execute(f"COPY (SELECT * EXCLUDE (differ) FROM r ORDER BY device, band, segment, time) TO '{part}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 200000)")
+        db.close()
         os.replace(part, name)
-        print(f"{first:%Y-%m}: {len(files)} days, {n:,} receiver-cycles, {(dt.datetime.now() - began).total_seconds():.0f} s", flush=True)
+        note = {"version": VERSION, "extract": expected, "days": days_of(first), "receiver_cycles": n, "sha256": manifest.sha256_file(name)}
+        Path(f"{name}.json.part").write_text(json.dumps(note))
+        os.replace(f"{name}.json.part", f"{name}.json")                  # last: a month without its note is made again
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30
+        print(f"{first:%Y-%m}: {len(files)} days, {n:,} receiver-cycles, {(dt.datetime.now() - began).total_seconds():.0f} s, peak {peak:.1f} GiB", flush=True)
 
 
 # ---- judging ----
 def judge(out, kept):
     out, kept = Path(out), Path(kept)
-    want = [f"{m:%Y-%m}" for m in months()]
-    have = sorted(f.stem for f in out.glob("*.parquet"))
-    gone = set(have) - set(want)
-    if gone or not have:
-        raise R.Refused("not the months of the training part")
+    names = [out / f"{m:%Y-%m}.parquet" for m in months()]
+    if [n for n in names if not Path(f"{n}.json").exists()] or {f.name for f in out.glob("*.parquet")} != {n.name for n in names}:
+        raise R.Refused("not exactly the months of the training part: every rule here looks into the months either side")
+    notes = [kept_month(n) for n in names]
+    if len({n["extract"] for n in notes}) != 1 or sum((n["days"] for n in notes), []) != [str(START + dt.timedelta(days=i)) for i in range((END - START).days)]:
+        raise R.Refused("the months are from two extracts, or lack a day")
     rx888, october = set(json.loads((kept / "places.json").read_text())["ka9q"]), set(np.unique(np.load(kept / "noise.npy", mmap_mode="r")["device"]).tolist())
     db = duckdb.connect()
     db.execute("SET temp_directory = ''; SET memory_limit = '24GB'")
-    files = [str(out / f"{m}.parquet") for m in have]
+    files = [str(n) for n in names]
+    if not epoch(START) <= (t := db.execute("SELECT min(time), max(time) FROM read_parquet(?)", [files]).fetchone())[0] <= t[1] < epoch(END):
+        raise R.Refused("a cycle outside the training part")
     devices = [r[0] for r in db.execute("SELECT DISTINCT device FROM read_parquet(?) ORDER BY 1", [files]).fetchall()]
     count, passing, hours, by_receiver, jumps = {}, {}, {}, {}, []
     unknown = {k: {"receivers": 0, "every_cycle_unknown": 0, "some_unknown": 0, "none_unknown": 0} for k in ("rx888", "other", "not_known")}
@@ -199,8 +226,11 @@ def judge(out, kept):
         kind = "rx888" if d in rx888 else "other" if d in october else "not_known"
         day = r["time"] // DAY
         positive = np.unique(day[r["ov"] > 0])
-        at, first = np.unique(r["time"], return_index=True)
-        offset = r["dt"].astype(float)[first]
+        known = np.isfinite(r["dt"])                                      # one band's row can lack what another's has: a value anywhere counts
+        at, first = np.unique(r["time"][known], return_index=True)
+        offset = r["dt"][known].astype(float)[first]
+        if (r["dt"][known].astype(float) != offset[np.searchsorted(at, r["time"][known])]).any():
+            raise R.Refused("a receiver has two clock readings in one cycle")
         lon = R.locator_centre(str(r["square"][0]) + "mm")[1] if r["square"][0] else None
         date = r["time"].astype("datetime64[s]").astype("datetime64[M]").astype("i8")                   # months since 1970
         month = (1970 + date // 12) * 100 + date % 12 + 1
@@ -244,18 +274,19 @@ def judge(out, kept):
                 q = hours.setdefault(f"{b} {kind}", np.zeros((24, 3), "i8"))
                 for w in (PASS, FAIL, UNKNOWN):
                     q[:, w] += np.bincount(h[state[on, 3] == w], minlength=24)
-        by_receiver[int(d)] = {"kind": kind, "cycles": len(day), "overload_share": round(float((r["ov"] > 0).mean()), 4)}
+        c = np.bincount(state[:, 3], minlength=3).tolist()
+        by_receiver[int(d)] = {"kind": kind, "pass_fail_unknown": c, "share_of_the_known": round(c[FAIL] / (c[PASS] + c[FAIL]), 4) if c[PASS] + c[FAIL] else None}
         lost = (day >= lo) & (day <= hi)
         if lost.any():
             u = state[lost, 3] == UNKNOWN
             unknown[kind]["receivers"] += 1
             unknown[kind]["every_cycle_unknown" if u.all() else "some_unknown" if u.any() else "none_unknown"] += 1
-    result = {"limits": __doc__.split("Limits:")[1].strip(), "months": [have[0], have[-1], len(have)], "months_missing": sorted(set(want) - set(have)), "receivers": len(devices), "by_band_segment_month": count,
+    result = {"limits": __doc__.split("Limits:")[1].strip(), "extract": notes[0]["extract"], "days": [str(START), str(END - dt.timedelta(days=1))], "part_months": {n.stem: f"{x['days'][0]} to {x['days'][-1]}" for n, x in zip(names, notes) if len(x["days"]) < 28}, "receivers": len(devices), "by_band_segment_month": count,
               "overload_by_solar_hour_pass_fail_unknown": {k: v.tolist() for k, v in sorted(hours.items())}, "overload_by_receiver": by_receiver,
               "overload_while_the_count_was_stuck": unknown, "steps_of_10_db": jumps}
     (out / "health.json").write_text(json.dumps(result))
     (out / "passing.json").write_text(json.dumps(passing))
-    print("receivers", len(devices), "months", len(have), "overload while stuck", unknown, "steps", len(jumps), flush=True)
+    print("receivers", len(devices), "months", len(names), "overload while stuck", unknown, "steps", len(jumps), flush=True)
     return result
 
 

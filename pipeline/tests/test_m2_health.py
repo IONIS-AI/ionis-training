@@ -57,6 +57,10 @@ check("6 earlier days are too few to judge by", fl(*[ok] * 6, dead)[-1], U)
 check("a gap in the record: the day before isn't the day before", fl(*[ok] * 8, dead, at=[*range(8), 20]), [P] * 8 + [F])
 check("few readings: unknown when even, passed when not, never in the baseline", (fl(*[ok] * 8, (1, -170), (5, -170), n=[720] * 8 + [359] * 2)[-2:], fl(*[dead] * 9, dead, n=[359] * 9 + [720])[-1]), ([U, P], U))
 check("no reading at all is unknown", fl(ok, (np.nan, np.nan), n=[720, 0]), [P, U])
+check("7 days, then dead: taking out the edge day doesn't end the spell", fl(*[ok] * 7, *[(1, -170)] * 3, ok), [P] * 6 + [F] * 5)
+check("a gap after a failed day: the next day isn't its neighbour", fl(*[ok] * 8, dead, (9, -140), at=[*range(9), 20], n=[720] * 9 + [100]), [P] * 7 + [F, F, P])
+check("a short day at the old level ends the spell, and is its edge", fl(*[ok] * 8, dead, (1, -140), ok, n=[720] * 9 + [100, 720]), [P] * 7 + [F] * 3 + [P])
+check("a short day still down, or one without a reading, doesn't end it", fl(*[ok] * 8, dead, (1, -170), (np.nan, np.nan), dead, ok, ok, n=[720] * 9 + [100, 0] + [720] * 3), [P] * 7 + [F, F, U, U, F, F, P])
 t = np.arange(12 * 720) * 120
 x = rng.normal(-140, 3, len(t))
 x[10 * 720 + 360:] = rng.normal(-172, .6, len(t) - 10 * 720 - 360)
@@ -66,6 +70,8 @@ check("from readings: dead from noon of the 11th day", H.floor(*H.daily(t, x)).t
 s = lambda *m: H.steps(np.arange(len(m)), np.full(len(m), 9.), np.array(m, float), np.full(len(m), 720), np.zeros(len(m), int))
 check("a change of gain is one step, on its day", s(*[-140] * 10, *[-162] * 10), [(10, -22.0)])
 check("up counts too, 9 dB doesn't, and one odd day isn't a step", (s(*[-140] * 10, *[-128] * 10), s(*[-140] * 10, *[-131] * 10), s(*[-140] * 10, -170, *[-140] * 10)), ([(10, 12.0)], [], []))
+
+check("a floor that is even isn't a normal spread", H.steps(np.arange(20), np.ones(20), np.array([-140.] * 10 + [-120] * 10), np.full(20, 720), np.zeros(20, int)), [])
 
 # ---- clock ----
 h = 3600
@@ -89,6 +95,7 @@ with tempfile.TemporaryDirectory() as d:
     D = Path(d)
     root = D / "e"
     first, n = dt.date(2025, 10, 17), 30
+    H.START = first
     rows = {}
     for dev, kind in ((1, "good"), (2, "dead"), (3, "stuck count"), (4, "quiet"), (5, "never decodes 10 m"), (6, "unlisted")):
         for b in (103, 109) if dev == 5 else (103,):
@@ -102,13 +109,21 @@ with tempfile.TemporaryDirectory() as d:
                 z.loc[(z.index % 720 >= 100) & (z.index % 720 < 200), ["dt_recent_median", "state"]] = [np.nan, "not_decoded"]
             if b == 109:
                 z["state"] = "not_decoded"
+            if dev == 6:                                                       # what the day after the training part would say, if it were read
+                extra = z[-720:].assign(e=z.e[-720:] + 86400, ov=9, dt_recent_median=5.)
+                z = pandas.concat([z, extra])
+            if dev == 5 and b == 103:
+                z.loc[z.index == 7000, "dt_recent_median"] = np.nan
+            if dev == 5 and b == 109:
+                z.loc[z.index == 7000, "dt_recent_median"] = 2.
+                z.loc[z.index != 7000, "dt_recent_median"] = np.nan
             rows[dev, b] = z
     allr = pandas.concat(rows.values())
     allr = pandas.concat([allr, allr.assign(state="not_decoded", decodes_24h=8)])              # two trials in each cycle
     db = duckdb.connect()
     db.execute("SET TimeZone = 'UTC'")
     files = []
-    for i in range(n):
+    for i in range(n + 1):
         day = first + dt.timedelta(days=i)
         f = root / "tier_a" / f"{day:%Y/%m}" / f"{day}.parquet"
         f.parent.mkdir(parents=True, exist_ok=True)
@@ -120,8 +135,11 @@ with tempfile.TemporaryDirectory() as d:
     sha = hashlib.sha256(manifest.canonical(m)).hexdigest()
     refused("another extract", lambda: H.collect(D / "o", root, "0" * 64), "not the extract")
     H.collect(D / "o", root, sha, "2025-10")
-    check("one month on its own", [p.name for p in (D / "o").iterdir()], ["2025-10.parquet"])
+    check("one month on its own", sorted(p.name for p in (D / "o").iterdir()), ["2025-10.parquet", "2025-10.parquet.json"])
+    refused("judged on part of it", lambda: H.judge(D / "o", D / "k"), "not exactly the months")
+    before = (D / "o/2025-10.parquet").stat().st_mtime_ns
     H.collect(D / "o", root, sha)
+    check("a month that is there isn't made again", (D / "o/2025-10.parquet").stat().st_mtime_ns == before, True)
     check("one row a cycle, and November stops at the 15th", db.execute("SELECT count(*), max(time) FROM read_parquet(?)", [str(D / "o/*.parquet")]).fetchone(), (7 * n * 720, H.epoch(dt.date(2025, 11, 16)) - 120))
     (D / "k").mkdir()
     k = np.zeros(5, R.NOISE)
@@ -141,9 +159,20 @@ with tempfile.TemporaryDirectory() as d:
     ten = c["109 main 202511"]
     check("a band never decoded is unknown on schedule, and only that", (ten["schedule_unknown"], ten["schedule_alone"], ten["pass"]), (full, full, 0))
     check("overload while stuck, by kind", {k: v["every_cycle_unknown"] for k, v in res["overload_while_the_count_was_stuck"].items()}, {"rx888": 1, "other": 0, "not_known": 1})
+    check("one band's bad clock counts on the other, where it has none", (c["103 main 202510"]["clock_fail"], c["109 main 202510"]["clock_fail"]), (1, 1))
     check("by solar hour adds up", {k: int(np.sum(v)) for k, v in res["overload_by_solar_hour_pass_fail_unknown"].items()}, {"103 not_known": n * 720, "103 other": 4 * n * 720, "103 rx888": n * 720, "109 other": n * 720})
-    check("overload by receiver", res["overload_by_receiver"]["1"]["overload_share"] if "1" in res["overload_by_receiver"] else res["overload_by_receiver"][1]["overload_share"], round(1 / 720, 4))
-    check("months that aren't there are named", (len(res["months_missing"]), res["months_missing"][-1]), (33, "2025-09"))
+    who = res["overload_by_receiver"]
+    check("overload by receiver: known, and all unknown isn't none", (who[1]["share_of_the_known"], who[3]["share_of_the_known"], who[3]["pass_fail_unknown"]), (round(1 / 720, 4), None, [0, 0, n * 720]))
+    check("part months are named", res["part_months"], {"2025-10": "2025-10-17 to 2025-10-31", "2025-11": "2025-11-01 to 2025-11-15"})
+    note = json.loads((D / "o/2025-10.parquet.json").read_text())
+    (D / "o/2025-10.parquet.json").write_text(json.dumps({**note, "extract": "0" * 64}))
+    refused("resumed over a month of another extract", lambda: H.collect(D / "o", root, sha), "another extract")
+    refused("judged over two extracts", lambda: H.judge(D / "o", D / "k"), "two extracts")
+    (D / "o/2025-10.parquet.json").write_text(json.dumps(note))
+    H.END = dt.date(2025, 11, 17)
+    H.collect(D / "late", root, sha)
+    H.END = dt.date(2025, 11, 16)
+    refused("a month that runs past the end", lambda: H.judge(D / "late", D / "k"), "lack a day")
     # one cycle whose trials disagree on the receiver's reading
     f = root / files[0]["path"]
     db.execute(f"COPY (SELECT * REPLACE (CASE WHEN state = 'decoded' AND epoch(cycle) = {H.epoch(first)} THEN -99 ELSE rms_level END AS rms_level) FROM read_parquet('{f}')) TO '{f}.new' (FORMAT PARQUET)")
@@ -153,6 +182,8 @@ with tempfile.TemporaryDirectory() as d:
     (root / manifest.MANIFEST).write_text(json.dumps(m))
     refused("a cycle with two readings stops it, and leaves no month behind", lambda: H.collect(D / "p", root, hashlib.sha256(manifest.canonical(m)).hexdigest()), "more than one value")
     check("no month file", list((D / "p").glob("*.parquet")), [])
+    H.START = first - dt.timedelta(days=1)
+    refused("a day the extract lacks", lambda: H.collect(D / "q", root, hashlib.sha256(manifest.canonical(m)).hexdigest()), "every day")
 
 print("all pass" if not bad else f"{bad} failures")
 sys.exit(bool(bad))
