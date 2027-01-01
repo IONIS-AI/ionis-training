@@ -51,6 +51,8 @@ from ionis_eval.grouping import locator_centre
 from ionis_extract import guard, manifest
 from ionis_m1.midday import _CALL, equation_of_time_h
 
+from . import bands
+
 UTC = dt.timezone.utc
 
 
@@ -60,7 +62,7 @@ class Refused(ValueError):
 
 GRID_SHA256 = "d79244241fa828025eea66884a156d3adaeab1015645ab3168d90d66c07dd384"      # the file the plan names
 FIRST, LAST = dt.date(2025, 10, 1), dt.date(2025, 11, 1)          # the day after the last
-BANDS = {103: "80 m", 105: "40 m", 107: "20 m"}
+BANDS = {c: bands.name(c) for c in (103, 105, 107)}
 DECIDING = (103, 105)
 LIMITS = {"max_execution_time": 600, "max_memory_usage": 4_000_000_000, "max_threads": 8,
           "max_bytes_before_external_group_by": 1_000_000_000, "max_bytes_before_external_sort": 1_000_000_000}

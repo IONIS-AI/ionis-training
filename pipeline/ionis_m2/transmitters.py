@@ -7,7 +7,7 @@ a pair that would pass. What it gives is **an upper bound, never a count of tran
 - One query a source, each source on its own: a witness is one receiver at one place in one source, so a line is one transmitter and square, receiver and square, band and minute. Inside the
   query, a minute in which nobody decoded the transmitter for enough hours is set aside first, which is only a saving: no line of it could reach the number. That inner count sees every row,
   sealed ones too, and decides nothing a line's own count doesn't.
-- **WSPRnet needs 598 hours, not 670:** on 29 to 31 October 2025 wspr.live gave the transmitter's square as the receiver's (wspr.silver RULE-12), so up to 72 hours of a line can carry another square.
+- WSPRnet was read at 598 hours, 72 fewer than it needed: we took wspr.silver's RULE-12 to mean a receiver's square was wrong on 29 to 31 October 2025, and only its last two characters were. That lets more in, never less; the count at 670 is given beside it.
 - **Sealed stations and paths** go as the lines arrive, before anything is added up.
 - A line whose names can't be read can't be checked against the sealed list. It isn't kept, but it is counted, and the bound includes it.
 - Then a station's own receivers go, and lines whose squares can't be within 50 km. WSPRnet's placeholder names (N0CALL and the like, RULE-15) aren't a station and are never read.
@@ -23,6 +23,7 @@ import datetime as dt
 import json
 import math
 import resource
+import re
 import statistics
 import time
 from pathlib import Path
@@ -81,7 +82,9 @@ def nearest_km(a, b):
 
 
 def base(call):
-    return R.re.split(r"[/_-]", call.upper(), maxsplit=1)[0]
+    """The station's own callsign: the longest part that is shaped like one, so DL/K1ABC, K1ABC/P and K1ABC-2 are K1ABC. The first part where none is."""
+    parts = re.split(r"[/_-]", call.upper())
+    return max((p for p in parts if re.fullmatch(r"[A-Z0-9]{1,3}[0-9][A-Z0-9]*[A-Z]", p)), key=len, default=parts[0])
 
 
 def screen(lines, sealed):

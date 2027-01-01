@@ -58,6 +58,7 @@ check("the next square but one is far, except near a pole", (T.nearest_km("FN31"
 # ---- the names ----
 check("one station under several names", {T.base(x) for x in ("k1abc", "K1ABC/P", "K1ABC-2", "K1ABC_KIWI")}, {"K1ABC"})
 
+check("a prefix isn't the station", [T.base(x) for x in ("DL/K1ABC", "EA8/K2BBB/P", "3DA0XY", "4U1ITU", "VK9X/G3ABC", "KP4", "SWL-JO72")], ["K1ABC", "K2BBB", "3DA0XY", "4U1ITU", "G3ABC", "KP4", "SWL"])
 check("two transmitters with one prefix are two", T.summary([{"tx": x, "rx": "R", "rx2": "", "band": 103, "hours": 744} for x in ("EA8/K1AAA", "EA8/K2BBB")])["at_most"], 2)
 
 # ---- the hour's window ----

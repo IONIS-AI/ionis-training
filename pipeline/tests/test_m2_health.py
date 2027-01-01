@@ -13,6 +13,7 @@ import pandas
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ionis_extract import manifest  # noqa: E402
 from ionis_m2 import health as H, receivers as R  # noqa: E402
+from ionis_m2 import quiet as Q
 
 bad = 0
 
@@ -109,23 +110,23 @@ with tempfile.TemporaryDirectory() as d:
     H.START = first
     rows = {}
     for dev, kind in ((1, "good"), (2, "dead"), (3, "stuck count"), (4, "quiet"), (5, "never decodes 10 m"), (6, "unlisted")):
-        for b in (103, 109) if dev == 5 else (103,):
+        for b in (103, 111) if dev == 5 else (103,):
             t = H.epoch(first) + 120 * np.arange(n * 720)
-            z = pandas.DataFrame({"e": t, "rx_device": dev, "band": b, "segment": "main", "rx_grid": "JO00", "mode": "WSPR-2", "state": "decoded", "rms_level": rng.normal(-140, 3, len(t)), "ov": 0, "decodes_24h": 9, "dt_recent_median": .1})
+            z = pandas.DataFrame({"e": t, "rx_device": dev, "band": b, "segment": "main", "rx_grid": "JO00", "mode": "WSPR-2", "state": "decoded", "rms_level": rng.normal(-140, 3, len(t)), "ov": 0, "decodes_24h": 9, "dt_recent_median": .1, "distance_km": 900})
             if dev == 1:
                 z.loc[z.index % 720 == 5, "ov"] = 4
             if dev == 2:
                 z.loc[z.index >= 20 * 720, "rms_level"] = rng.normal(-170, .5, 10 * 720)
             if dev == 4:
                 z.loc[(z.index % 720 >= 100) & (z.index % 720 < 200), ["dt_recent_median", "state"]] = [np.nan, "not_decoded"]
-            if b == 109:
+            if b == 111:
                 z["state"] = "not_decoded"
             if dev == 6:                                                       # what the day after the training part would say, if it were read
                 extra = z[-720:].assign(e=z.e[-720:] + 86400, ov=9, dt_recent_median=5.)
                 z = pandas.concat([z, extra])
             if dev == 5 and b == 103:
                 z.loc[z.index == 7000, "dt_recent_median"] = np.nan
-            if dev == 5 and b == 109:
+            if dev == 5 and b == 111:
                 z.loc[z.index == 7000, "dt_recent_median"] = 2.
                 z.loc[z.index != 7000, "dt_recent_median"] = np.nan
             rows[dev, b] = z
@@ -167,17 +168,22 @@ with tempfile.TemporaryDirectory() as d:
     check("RX888 stuck at 0, and a receiver not known to be one or not, are unknown", (x["overload_unknown"], x["receivers"], x["receivers_passing"], x["receivers_passing_with_unknown_overload"]), (2 * full, 6, 4, 6))
     check("without the overload rule the 15 cycles come back, and the two receivers", x["pass_without_overload_rule"] - x["pass"], 15 + 2 * (full - 1))
     check("quiet hours aren't lost", (x["clock_fail"], x["clock_unknown"], x["clock_stand_in"], x["clock_stand_in_passed"]), (0, 0, 15 * 100, 15 * 100))
-    ten = c["109 main 202511"]
+    ten = c["111 main 202511"]
     check("a band never decoded is unknown on schedule, and only that", (ten["schedule_unknown"], ten["schedule_alone"], ten["pass"]), (full, full, 0))
     check("overload while stuck, by kind", {k: v["every_cycle_unknown"] for k, v in res["overload_while_the_count_was_stuck"].items()}, {"rx888": 1, "other": 0, "not_known": 1})
-    check("one band's bad clock counts on the other, where it has none", (c["103 main 202510"]["clock_fail"], c["109 main 202510"]["clock_fail"]), (1, 1))
-    check("by solar hour adds up", {k: int(np.sum(v)) for k, v in res["overload_by_solar_hour_pass_fail_unknown"].items()}, {"103 not_known": n * 720, "103 other": 4 * n * 720, "103 rx888": n * 720, "109 other": n * 720})
+    check("one band's bad clock counts on the other, where it has none", (c["103 main 202510"]["clock_fail"], c["111 main 202510"]["clock_fail"]), (1, 1))
+    check("by solar hour adds up", {k: int(np.sum(v)) for k, v in res["overload_by_solar_hour_pass_fail_unknown"].items()}, {"103 not_known": n * 720, "103 other": 4 * n * 720, "103 rx888": n * 720, "111 other": n * 720})
     g = dict(zip(res["by_solar_hour_rows"], res["by_solar_hour"]["103 main 202511"]))
     check("the losses add up by solar hour and by combination", (sum(g["cycles"]), sum(g["pass"]), sum(g["overload_unknown"]), sum(x["lost_by_combination"].values())), (x["cycles"], x["pass"], x["overload_unknown"], x["cycles"] - x["pass"]))
     check("floor days under three limits", res["floor_days_failed_by_spread_limit"]["103 main"], {"2 dB": 11, "3 dB": 11, "4 dB": 11, "days": 6 * n})
     fails = np.array(res["overload_by_solar_hour_pass_fail_unknown"]["103 other"])[:, 1]
     check("the known longitude is used, the square's middle otherwise", (res["receivers_with_longitude_from_the_square"], np.flatnonzero(fails).tolist()), (4, [6]))
     who = res["overload_by_receiver"]
+    q = Q.run(D / "o", D / "quiet.json", root)
+    lost = sum(v["schedule_alone"] for k, v in c.items() if k.startswith(f"{Q.BAND} "))
+    check("the 10 m check finds step 9's loss, and with no neighbour it can't tell", (q["band"], q["lost_to_the_schedule_rule_alone"], dict(q["rules"]["rule_1"]), q["decision"]), ("10 m", lost, {Q.UNSURE: lost}, "the limit goes back: too little to tell"))
+    text = H.table(c)
+    check("the table names its bands", (f"  10 m {c[f'{Q.BAND} main 202511']['receivers']}/" in text, "15 m" in text), (True, False))
     check("overload by receiver: known, and all unknown isn't none", (who[1]["share_of_the_known"], who[3]["share_of_the_known"], who[3]["pass_fail_unknown"]), (round(1 / 720, 4), None, [0, 0, n * 720]))
     check("part months are named", res["part_months"], {"2025-10": "2025-10-17 to 2025-10-31", "2025-11": "2025-11-01 to 2025-11-15"})
     note = json.loads((D / "o/2025-10.parquet.json").read_text())

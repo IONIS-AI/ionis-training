@@ -29,6 +29,7 @@ import numpy as np
 
 from ionis_extract import manifest
 
+from . import bands
 from . import receivers as R
 
 START, END = dt.date(2023, 1, 16), dt.date(2025, 11, 16)              # the extract's training part, every day of it: both ends of a rule lie inside
@@ -346,14 +347,33 @@ def judge(out, kept):
     return result
 
 
+def table(count, codes=(103, 105, 107, 109, 111)):
+    """The record's text by month, from the counts in health.json. Every band's name comes from `bands`."""
+    got = lambda b, m: count.get(f"{b} main {m}")
+    when = sorted({k.split()[2] for k in count if k.split()[1] == "main" and int(k.split()[0]) in codes})
+    out = ["Receivers by month, main segment: all / rule as it is / unknown overload let in / no overload rule. A receiver counts with one passing cycle or more."]
+    for m in when:
+        out.append(m + "".join(f"  {bands.name(b)} " + "/".join(str(c[f"receivers{k}"]) for k in ("", "_passing", "_passing_with_unknown_overload", "_passing_without_overload_rule")) for b in codes if (c := got(b, m))))
+    out += ["", "% of cycles by month, main segment: pass; each check failed/unknown"]
+    for b in codes:
+        for m in when:
+            if c := got(b, m):
+                p = lambda k: f"{100 * c[k] / c['cycles']:.1f}"
+                out.append(f"{bands.name(b)} {m} {c['cycles']} pass {p('pass')} " + " ".join(f"{q} {p(q + '_fail')}/{p(q + '_unknown')}" for q in CHECKS) + f" stand-in {p('clock_stand_in')}")
+    return "\n".join(out) + "\n"
+
+
 def main(argv=None):
     import argparse
     a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    a.add_argument("step", choices=["collect", "judge"])
+    a.add_argument("step", choices=["collect", "judge", "table"])
     a.add_argument("out", type=Path)
     for x in ("--extract", "--extract-sha256", "--month", "--kept"):
         a.add_argument(x)
     a = a.parse_args(argv)
+    if a.step == "table":                                                # out is health.json
+        print(table(json.loads(a.out.read_text())["by_band_segment_month"]), end="")
+        return
     try:
         collect(a.out, a.extract, a.extract_sha256, a.month) if a.step == "collect" else judge(a.out, a.kept)
     except Exception as e:
