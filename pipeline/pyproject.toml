@@ -11,6 +11,8 @@ dependencies = [
     "safetensors>=0.4",
     "clickhouse-connect>=0.7",
     "ionis-validate==4.0.5",    # the published physics tests and V22-gamma checkpoint  # imported at module level by V22's train_common; never queried here
+    "cmdstanpy>=2.0.0",
+    "arviz>=0.23.4",
 ]
 
 [tool.uv]

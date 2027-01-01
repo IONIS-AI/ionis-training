@@ -27,3 +27,8 @@ results/*.log
 *.safetensors
 results/*.log
 *_meta.json
+
+# Compiled Stan models
+pipeline/ionis_m3/first_fit
+pipeline/ionis_m3/first_fit.hpp
+pipeline/ionis_m3/*.dSYM/
