@@ -81,10 +81,15 @@ def nearest_km(a, b):
     return 2 * 6371 * math.asin(math.sqrt(h))
 
 
-def base(call):
-    """The station's own callsign: the longest part that is shaped like one, so DL/K1ABC, K1ABC/P and K1ABC-2 are K1ABC. The first part where none is."""
+def own(call):
+    """Every part of a name that is shaped like a callsign: DL/K1ABC, K1ABC/P and K1ABC-2 give K1ABC; VP2E/W1AW gives both. The first part where none is."""
     parts = re.split(r"[/_-]", call.upper())
-    return max((p for p in parts if re.fullmatch(r"[A-Z0-9]{1,3}[0-9][A-Z0-9]*[A-Z]", p)), key=len, default=parts[0])
+    return {p for p in parts if re.fullmatch(r"[A-Z0-9]{1,3}[0-9][A-Z0-9]*[A-Z]", p)} or {parts[0]}
+
+
+def same_station(a, b):
+    """Two names that share any callsign are one station, whatever the order."""
+    return bool(own(a) & own(b))
 
 
 def screen(lines, sealed):
@@ -99,7 +104,7 @@ def screen(lines, sealed):
             why = "sealed_station"
         elif block_code(field_block(a), field_block(b)) in sealed.blocks:
             why = "sealed_path"
-        elif base(tx) == base(rx):
+        elif same_station(tx, rx):
             why = "own_receiver"
         elif nearest_km(a, b) > FAR_KM:
             why = "over_50_km"

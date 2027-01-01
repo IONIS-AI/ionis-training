@@ -56,9 +56,9 @@ check("never more than the true nearest distance", worst < 1e-6, True)
 check("the next square but one is far, except near a pole", (T.nearest_km("FN31", "FN51") > 50, T.nearest_km("FN31", "FN33") > 50, T.nearest_km("FR39", "FR59") > 50), (True, True, False))
 
 # ---- the names ----
-check("one station under several names", {T.base(x) for x in ("k1abc", "K1ABC/P", "K1ABC-2", "K1ABC_KIWI")}, {"K1ABC"})
+check("one station under several names", [T.same_station("K1ABC", x) for x in ("k1abc", "K1ABC/P", "K1ABC-2", "K1ABC_KIWI", "DL/K1ABC", "VP2E/K1ABC", "K1ABC/VP2E")], [True] * 7)
 
-check("a prefix isn't the station", [T.base(x) for x in ("DL/K1ABC", "EA8/K2BBB/P", "3DA0XY", "4U1ITU", "VK9X/G3ABC", "KP4", "SWL-JO72")], ["K1ABC", "K2BBB", "3DA0XY", "4U1ITU", "G3ABC", "KP4", "SWL"])
+check("a shared prefix, or none, isn't a shared station", [T.same_station(*x) for x in (("DL/K1ABC", "DL/K2BBB"), ("EA8/K1AAA", "EA8/K2BBB/P"), ("3DA0XY", "4U1ITU"), ("K1ABC", "K1ABD"), ("SWL-JO72", "SWL-JO73"))], [False] * 4 + [True])
 check("two transmitters with one prefix are two", T.summary([{"tx": x, "rx": "R", "rx2": "", "band": 103, "hours": 744} for x in ("EA8/K1AAA", "EA8/K2BBB")])["at_most"], 2)
 
 # ---- the hour's window ----
