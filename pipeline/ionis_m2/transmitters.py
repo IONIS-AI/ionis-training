@@ -56,8 +56,9 @@ def _hours(t):
     return "(" + " + ".join(f"bitCount(groupBitOr(if(intDiv({h}, 64) = {w}, bitShiftLeft(toUInt64(1), {h} % 64), toUInt64(0))))" for w in range(math.ceil(HOURS / 64))) + ")"
 
 
-def pairs_sql(table):
-    t, rx, rx2, who, need = SOURCES[table]
+def pairs_sql(table, need=None):
+    t, rx, rx2, who, first = SOURCES[table]
+    need = need or first
     key = f"toString(tx_call) AS tx, band, toMinute({t}, 'UTC') AS minute"
     return (f"WITH heard AS (SELECT {key} FROM {table} WHERE {_where(t)} AND {who} GROUP BY tx, band, minute HAVING {_hours(t)} >= {need})"
             f" SELECT {key}, toString({rx}) AS rx, toString({rx2}) AS rx2, toString(tx_grid) AS tx_square, toString(rx_grid) AS rx_square, {_hours(t)} AS hours"
@@ -82,7 +83,8 @@ def nearest_km(a, b):
 
 
 def own(call):
-    """Every part of a name that is shaped like a callsign: DL/K1ABC, K1ABC/P and K1ABC-2 give K1ABC; VP2E/W1AW gives both. The first part where none is."""
+    """Every part of a name that is shaped like a callsign: DL/K1ABC, K1ABC/P and K1ABC-2 give K1ABC; VP2E/W1AW gives both. The first part where none is.
+    A prefix shaped like a callsign joins two stations that share it (VP2E/W1AW and VP2E/K2BBB): their pair is dropped, never wrongly kept."""
     parts = re.split(r"[/_-]", call.upper())
     return {p for p in parts if re.fullmatch(r"[A-Z0-9]{1,3}[0-9][A-Z0-9]*[A-Z]", p)} or {parts[0]}
 
@@ -153,21 +155,26 @@ def shut(minute):
     return 5 <= minute <= 25
 
 
-def ask(client, what, out, sql, parameters=None, now=lambda: dt.datetime.now(dt.timezone.utc), **settings):
-    """One query: inside the hour's window, with memory and disk looked at just before. If the look itself ran into the closed minutes, wait and look again."""
+def ask(client, what, out, sql, parameters=None, now=lambda: dt.datetime.now(dt.timezone.utc), ledger=None, **settings):
+    """One query: inside the hour's window, with memory and disk looked at just before. If the look itself ran into the closed minutes, wait and look again.
+    `ledger` gets what the server says the query cost: no text of the query, and no name."""
     while True:
         window(client)
         client.before(what, out)
         if not shut(now().minute):
-            return client.query(sql, parameters=parameters, settings=settings).result_rows
+            r = client.query(sql, parameters=parameters, settings=settings)
+            if ledger is not None:
+                n = lambda k: int(r.summary[k]) if k in r.summary else None
+                ledger.append({"read": what, "query_id": r.query_id, "rows_read": n("read_rows"), "rows_back": len(r.result_rows), "seconds": n("elapsed_ns") and round(n("elapsed_ns") / 1e9, 1), "peak_mib": n("memory_usage") and round(n("memory_usage") / 2 ** 20)})
+            return r.result_rows
 
 
-def registry(client, out):
-    """({site: group}, {site: callsign}) of registry version 2, for the sealed list."""
+def registry(client, out, ledger=None):
+    """({site: group}, {site: callsign}, {(callsign, square): site}) of registry version 2. The first two are for the sealed list; no locator leaves this function."""
     from ionis_eval import grouping
     from ionis_extract import sealed_coverage
-    sites = [dict(zip(("site_id", "callsign", "square", "locators", "status"), (int(r[0]), r[1], r[2], list(r[3] or []), r[4]))) for r in ask(client, "the registry", out, sealed_coverage.SITES, {"version": 2})]
-    return grouping.build_groups(sites)["group"], {s["site_id"]: s["callsign"] for s in sites}
+    sites = [dict(zip(("site_id", "callsign", "square", "locators", "status"), (int(r[0]), r[1], r[2], list(r[3] or []), r[4]))) for r in ask(client, "the registry", out, sealed_coverage.SITES, {"version": 2}, ledger=ledger)]
+    return grouping.build_groups(sites)["group"], {s["site_id"]: s["callsign"] for s in sites}, {(s["callsign"], s["square"]): s["site_id"] for s in sites}
 
 
 def look(client, spec, out):
@@ -178,7 +185,7 @@ def look(client, spec, out):
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         guard.required(client)
         out.mkdir(mode=0o700)
-        group, calls = registry(client, out)
+        group, calls, _ = registry(client, out)
         s = exclusion.Sealed(str(spec), group, calls, 28)
         R.forget(spec)
         print("registry read; sealed copy deleted", flush=True)
