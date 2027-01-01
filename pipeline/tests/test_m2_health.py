@@ -181,7 +181,8 @@ with tempfile.TemporaryDirectory() as d:
     who = res["overload_by_receiver"]
     q = Q.run(D / "o", D / "quiet.json", root)
     lost = sum(v["schedule_alone"] for k, v in c.items() if k.startswith(f"{Q.BAND} "))
-    check("the 10 m check finds step 9's loss, and with no neighbour it can't tell", (q["band"], q["lost_to_the_schedule_rule_alone"], dict(q["rules"]["rule_1"]), q["decision"]), ("10 m", lost, {Q.UNSURE: lost}, "the limit goes back: too little to tell"))
+    w = {"rule_1": {Q.UNSURE: lost}, "rule_2": {Q.UNSURE: lost}}
+    check("the 10 m check finds step 9's loss: never a decode, so no limit could save it", (q["band"], q["lost_to_the_schedule_rule_alone"], q["by_cause"], q["decision"]), ("10 m", lost, {"a decode on one side only, or none": w}, "the limit stays"))
     text = H.table(c)
     check("the table names its bands", (f"  10 m {c[f'{Q.BAND} main 202511']['receivers']}/" in text, "15 m" in text), (True, False))
     check("overload by receiver: known, and all unknown isn't none", (who[1]["share_of_the_known"], who[3]["share_of_the_known"], who[3]["pass_fail_unknown"]), (round(1 / 720, 4), None, [0, 0, n * 720]))

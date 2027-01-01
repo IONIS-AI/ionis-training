@@ -6,8 +6,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
+
 from ionis_m1 import midday
 from ionis_m2 import bands
+from ionis_m2 import health as H
 from ionis_m2 import quiet as Q
 from ionis_m2 import receivers as R
 
@@ -33,14 +36,17 @@ check("10 m is 111 and 15 m is 109", (bands.code("10 m"), bands.code("15 m"), Q.
 HERE, NEXT, AWAY, X = "FN31", "FN42", "EM12", 100
 
 
-def case(w, n=720):
-    """`w`: [(square, decoded that day, and from afar, passes the schedule rule, decodes either side)]."""
-    other, whole, heard, far, square = {(1, X): n}, {(1, X): 0}, {1: {X - 20, X + 20}}, {}, {(1, X): HERE}
+H0, GAP = X * 24, Q.GAP
+
+
+def case(w, n=720, at=3):
+    """`w`: [(square, decoded at 03 UTC that day, and from afar, passes the schedule rule, decodes either side)]; the receiver lost the hour `at`."""
+    other, whole, heard, far, square = {(1, X): n}, {(1, X): 0}, {}, {}, {(1, X): HERE}
     for d, (s, near, afar, whole_day, around) in enumerate(w, 2):
         other[d, X], whole[d, X], square[d, X] = n, n if whole_day else 0, s
-        heard[d] = ({X} if near else set()) | ({X - 30, X + 30} if around else set())
-        far[d] = {X} if afar else set()
-    return Q.judge([(1, X)], whole, other, heard, far, square)[1, X]
+        heard[d] = ({H0 + 3} if near else set()) | ({H0 - 720, H0 + 720} if around else set())
+        far[d] = {H0 + 3} if afar else set()
+    return Q.judge({(1, X, GAP): {H0 + at}}, whole, other, heard, far, square)[1, X, GAP]
 
 
 silent = lambda s, whole=True, around=True: (s, False, False, whole, around)
@@ -52,14 +58,25 @@ check("one that decoded outweighs two silent", case([silent(NEXT), silent(HERE),
 check("a local station isn't an open band under rule 2", case([silent(HERE), (NEXT, True, False, True, True)]), (Q.THIS, Q.QUIET))
 check("in a long closure the witnesses fail the schedule rule too", case([silent(NEXT, whole=False), silent(HERE, whole=False)]), (Q.UNSURE, Q.QUIET))
 check("a receiver that never decodes the band isn't a witness for rule 2", case([silent(NEXT, False, False), silent(HERE, False, False)]), (Q.UNSURE, Q.UNSURE))
+check("a decode at another hour than the loss doesn't count", case([silent(HERE), (NEXT, True, True, True, True)], at=4), (Q.QUIET, Q.QUIET))
 check("too far away", case([silent(AWAY), silent(AWAY)]), (Q.UNSURE, Q.UNSURE))
 check("half a day is enough, less isn't", (case([silent(NEXT), silent(HERE)], 360), case([silent(NEXT), silent(HERE)], 359)), ((Q.QUIET, Q.QUIET), (Q.UNSURE, Q.UNSURE)))
 
+# ---- why it was lost ----
+t0 = H.epoch(H.START)
+d = 86400
+check("the cause", Q.causes(np.array([t0 + 5 * d, t0 + 20 * d, t0 + 60 * d, t0 + 20 * d]), np.array([t0 + 10 * d, t0 + 40 * d]), np.array([3, 3, 3, 0])).tolist(),
+      ["a decode on one side only, or none", GAP, "a decode on one side only, or none", "no decode on any band that day"])
+
 # ---- the decision ----
-d = lambda a, b: Q.decision({"rule_1": dict(zip((Q.QUIET, Q.THIS, Q.UNSURE), a)), "rule_2": dict(zip((Q.QUIET, Q.THIS, Q.UNSURE), b))})
-check("quiet for over a tenth under either rule", (d((11, 89, 0), (0, 100, 0)), d((0, 100, 0), (11, 89, 0))), ("the limit goes back: the band was quiet for more than a tenth",) * 2)
-check("a tenth isn't over a tenth; one rule that can tell is enough", d((10, 39, 51), (10, 40, 50)), "the limit stays")
-check("neither can tell", d((0, 49, 51), (0, 49, 51)), "the limit goes back: too little to tell")
+v = lambda *n: dict(zip((Q.QUIET, Q.THIS, Q.UNSURE), n))
+say = lambda a, b, **more: Q.decision({"all": {"rule_1": v(*a), "rule_2": v(*b)}, **more})
+check("neighbours silent for over a tenth under either rule", (say((11, 89, 0), (0, 100, 0)), say((0, 100, 0), (11, 89, 0))), ("the limit goes back: all, rule_1: neighbours silent for over a tenth", "the limit goes back: all, rule_2: neighbours silent for over a tenth"))
+check("a tenth isn't over a tenth, nor a half over a half", say((10, 90, 0), (5, 45, 50)), "the limit stays")
+check("the tenth is of what could be told", say((0, 100, 0), (6, 50, 44)).startswith("the limit goes back"), True)
+check("rule 1 can't answer for rule 2", say((0, 100, 0), (0, 0, 100)), "the limit goes back: all: rule 2 can't tell for over half")
+check("one part of the year is enough", say((0, 1000, 0), (0, 1000, 0), summer={"rule_1": v(0, 50, 0), "rule_2": v(20, 30, 0)}), "the limit goes back: summer, rule_2: neighbours silent for over a tenth")
+check("a part without losses says nothing", say((0, 9, 0), (0, 9, 0), summer={"rule_1": {}, "rule_2": {}}), "the limit stays")
 
 print("all pass" if not bad else f"{bad} failures")
 sys.exit(bool(bad))
