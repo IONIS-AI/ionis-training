@@ -2,9 +2,10 @@
 
 The schedule rule (DC4) needs a decode on the band before and after a cycle, at most 14 days apart. If a shut band is what makes a receiver silent for longer, those days are lost and what is left leans towards "open".
 Looked at here: every 10 m cycle that fails the schedule rule and passes the other four checks, by receiver, day and cause. **Only the cause "gap over 14 days" decides:** another limit could save no other.
-The witnesses are other receivers within 500 km, over the hours of that day in which the receiver lost cycles.
+The witnesses are other receivers within 500 km, over the same day.
+The unit is the day, not the hour: the limit loses whole days, and 10 m is silent on most nights anyway, so hour by hour every ordinary night would count as silent neighbours.
 
-- **Rule 1.** A witness has 360 or more cycles that day that pass all five checks. One of them decoded WSPR-2 on 10 m in those hours: "a neighbour heard". Two or more, and none did: "neighbours silent". Else "can't tell".
+- **Rule 1.** A witness has 360 or more cycles that day that pass all five checks. One of them decoded WSPR-2 on 10 m that day: "a neighbour heard". Two or more, and none did: "neighbours silent". Else "can't tell".
 - **Rule 2** closes three gaps in rule 1. In a long closure every witness fails the schedule rule too, so here it needs only the other four checks, and a decode on 10 m in the 60 days before and the 60 after.
   A local station can be heard while the band is shut, so only a decode from over 200 km counts. Receivers on one antenna aren't two witnesses, so the silent ones must be in two squares or more.
 
@@ -59,7 +60,7 @@ def causes(t, decodes, h24):
     d = d[(d >= H.epoch(H.START)) & (d < H.epoch(H.END))]
     b, a = np.searchsorted(d, t, side="left") - 1, np.searchsorted(d, t, side="right")
     both = (b >= 0) & (a < len(d))
-    return np.where(h24 <= 0, "no decode on any band that day", np.where(both, GAP, "a decode on one side only, or none"))
+    return np.where(h24 <= 0, "24-hour decode count missing or 0", np.where(both, GAP, "a decode on one side only, or none"))
 
 
 def verdict(witnesses, squares=1):
@@ -70,13 +71,13 @@ def verdict(witnesses, squares=1):
 
 
 def judge(lost, whole, other, heard, far, square):
-    """{(receiver, day, cause): (rule 1, rule 2)} for `lost`: {(receiver, day, cause): hours}. `whole`, `other`: cycles that pass all five checks, or the four without the schedule, by receiver and day;
-    `heard`, `far`: {receiver: hours with a decode, and with one from over 200 km}; `square`: by receiver and day. Hours and days are counted from 1970."""
+    """{(receiver, day, cause): (rule 1, rule 2)} for the keys of `lost`. `whole`, `other`: cycles that pass all five checks, or the four without the schedule, by receiver and day;
+    `heard`, `far`: {receiver: days with a decode, and with one from over 200 km}; `square`: by receiver and day. Days are counted from 1970."""
     by_day, km = defaultdict(list), {}
     for (d, x), n in other.items():
         if n >= ENOUGH:
             by_day[x].append(d)
-    days = {d: np.unique(np.array(sorted(v), "i8") // 24) for d, v in heard.items()}
+    days = {d: np.array(sorted(v), "i8") for d, v in heard.items()}
 
     def near(a, b):
         k = (a, b) if a < b else (b, a)
@@ -88,10 +89,10 @@ def judge(lost, whole, other, heard, far, square):
         v = days.get(d, np.array([], "i8"))
         return bool(((v >= x - AROUND) & (v < x)).any() and ((v > x) & (v <= x + AROUND)).any())
     out = {}
-    for (d, x, why), hours in lost.items():
+    for d, x, why in lost:
         by = [w for w in by_day[x] if w != d and near(square[d, x], square[w, x])]
-        one = [(square[w, x], bool(hours & heard.get(w, set()))) for w in by if whole.get((w, x), 0) >= ENOUGH]
-        two = [(square[w, x], bool(hours & far.get(w, set()))) for w in by if active(w, x)]
+        one = [(square[w, x], x in heard.get(w, ())) for w in by if whole.get((w, x), 0) >= ENOUGH]
+        two = [(square[w, x], x in far.get(w, ())) for w in by if active(w, x)]
         out[d, x, why] = verdict(one), verdict(two, 2)
     return out
 
@@ -114,8 +115,8 @@ def month(x):
     return f"{dt.date(1970, 1, 1) + dt.timedelta(days=int(x)):%Y%m}"
 
 
-def far_hours(root, expected):
-    """{receiver: hours with a WSPR-2 decode on the band from over 200 km}, from the extract's days inside the training part."""
+def far_days(root, expected):
+    """{receiver: days with a WSPR-2 decode on the band from over 200 km}, from the extract's days inside the training part."""
     m, out = json.loads((Path(root) / manifest.MANIFEST).read_bytes()), defaultdict(set)
     if hashlib.sha256(manifest.canonical(m)).hexdigest() != expected:
         raise R.Refused("not the extract that step 9 read")
@@ -124,7 +125,7 @@ def far_hours(root, expected):
         raise R.Refused("no day of the training part")
     db = duckdb.connect()
     db.execute("SET temp_directory = ''; SET memory_limit = '16GB'; SET threads = 12; SET TimeZone = 'UTC'")
-    for d, x in db.execute(f"SELECT DISTINCT rx_device, epoch(cycle)::BIGINT // {H.HOUR} FROM read_parquet(?) WHERE band = {BAND} AND segment = 'main' AND state = 'decoded' AND mode = 'WSPR-2' AND rx_device IS NOT NULL"
+    for d, x in db.execute(f"SELECT DISTINCT rx_device, epoch(cycle)::BIGINT // {H.DAY} FROM read_parquet(?) WHERE band = {BAND} AND segment = 'main' AND state = 'decoded' AND mode = 'WSPR-2' AND rx_device IS NOT NULL"
                            f" AND distance_km > {FAR_KM}", [files]).fetchall():
         out[d].add(x)
     return out
@@ -138,7 +139,7 @@ def run(folder, out, root):
         H.kept_month(n, was["extract"])
     db = duckdb.connect()
     db.execute("SET temp_directory = ''; SET memory_limit = '24GB'")
-    lost, whole, other, heard, square, cycles, alone, hours = Counter(), {}, {}, {}, {}, Counter(), Counter(), {}
+    lost, whole, other, heard, square, cycles, alone = Counter(), {}, {}, {}, {}, Counter(), Counter()
     for done, d in enumerate(sorted(int(k) for k in was["overload_by_receiver"])):
         H.memory(done)
         r = {k: np.ma.filled(v, np.nan) if k in ("rms", "dt") else np.asarray(v) for k, v in db.execute(
@@ -146,7 +147,7 @@ def run(folder, out, root):
         on, t, state, h = states(r, was["overload_by_receiver"][str(d)]["kind"] == "other")
         ok, day = state == H.PASS, t // H.DAY
         four = ok[:, :4].all(1)
-        heard[d] = set(np.unique(t[h] // H.HOUR).tolist())
+        heard[d] = set(np.unique(day[h]).tolist())
         gone = four & ~ok[:, 4]
         why = causes(t, r["time"][(r["band"] == BAND) & r["heard"].astype(bool)], r["h24"][on])
         for x, i, n in zip(*np.unique(day, return_index=True, return_counts=True)):
@@ -155,14 +156,13 @@ def run(folder, out, root):
             other[d, x], whole[d, x] = int(four[k].sum()), int((four[k] & ok[k, 4]).sum())
             cycles[month(x)] += int(n)
             for w in np.unique(why[k][gone[k]]):
-                q = gone[k] & (why[k] == w)
-                lost[d, x, str(w)], hours[d, x, str(w)] = int(q.sum()), set((t[k][q] // H.HOUR).tolist())
-                alone[month(x)] += int(q.sum())
+                lost[d, x, str(w)] = int((gone[k] & (why[k] == w)).sum())
+                alone[month(x)] += lost[d, x, str(w)]
     for m in {k.split()[2] for k in was["by_band_segment_month"] if k.startswith(f"{BAND} main ")} | set(cycles):
         c = was["by_band_segment_month"].get(f"{BAND} main {m}", {"cycles": 0, "schedule_alone": 0})
         if (c["cycles"], c["schedule_alone"]) != (cycles[m], alone[m]):
             raise R.Refused(f"{m}: not step 9's counts")
-    got = judge(hours, whole, other, heard, far_hours(root, was["extract"]), square)
+    got = judge(lost, whole, other, heard, far_days(root, was["extract"]), square)
     new = lambda: {"rule_1": Counter(), "rule_2": Counter()}
     by_cause, parts, by_month = defaultdict(new), {k: new() for k in ("whole period", "May to August", "the other months")}, defaultdict(new)
     for key, v in got.items():

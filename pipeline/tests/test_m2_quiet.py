@@ -36,17 +36,17 @@ check("10 m is 111 and 15 m is 109", (bands.code("10 m"), bands.code("15 m"), Q.
 HERE, NEXT, AWAY, X = "FN31", "FN42", "EM12", 100
 
 
-H0, GAP = X * 24, Q.GAP
+GAP = Q.GAP
 
 
-def case(w, n=720, at=3):
-    """`w`: [(square, decoded at 03 UTC that day, and from afar, passes the schedule rule, decodes either side)]; the receiver lost the hour `at`."""
+def case(w, n=720):
+    """`w`: [(square, decoded that day, and from afar, passes the schedule rule, decodes either side)]."""
     other, whole, heard, far, square = {(1, X): n}, {(1, X): 0}, {}, {}, {(1, X): HERE}
     for d, (s, near, afar, whole_day, around) in enumerate(w, 2):
         other[d, X], whole[d, X], square[d, X] = n, n if whole_day else 0, s
-        heard[d] = ({H0 + 3} if near else set()) | ({H0 - 720, H0 + 720} if around else set())
-        far[d] = {H0 + 3} if afar else set()
-    return Q.judge({(1, X, GAP): {H0 + at}}, whole, other, heard, far, square)[1, X, GAP]
+        heard[d] = ({X} if near else set()) | ({X - 30, X + 30} if around else set())
+        far[d] = {X} if afar else set()
+    return Q.judge({(1, X, GAP): 1}, whole, other, heard, far, square)[1, X, GAP]
 
 
 silent = lambda s, whole=True, around=True: (s, False, False, whole, around)
@@ -58,7 +58,6 @@ check("one that decoded outweighs two silent", case([silent(NEXT), silent(HERE),
 check("a local station isn't an open band under rule 2", case([silent(HERE), (NEXT, True, False, True, True)]), (Q.THIS, Q.QUIET))
 check("in a long closure the witnesses fail the schedule rule too", case([silent(NEXT, whole=False), silent(HERE, whole=False)]), (Q.UNSURE, Q.QUIET))
 check("a receiver that never decodes the band isn't a witness for rule 2", case([silent(NEXT, False, False), silent(HERE, False, False)]), (Q.UNSURE, Q.UNSURE))
-check("a decode at another hour than the loss doesn't count", case([silent(HERE), (NEXT, True, True, True, True)], at=4), (Q.QUIET, Q.QUIET))
 check("too far away", case([silent(AWAY), silent(AWAY)]), (Q.UNSURE, Q.UNSURE))
 check("half a day is enough, less isn't", (case([silent(NEXT), silent(HERE)], 360), case([silent(NEXT), silent(HERE)], 359)), ((Q.QUIET, Q.QUIET), (Q.UNSURE, Q.UNSURE)))
 
@@ -66,7 +65,7 @@ check("half a day is enough, less isn't", (case([silent(NEXT), silent(HERE)], 36
 t0 = H.epoch(H.START)
 d = 86400
 check("the cause", Q.causes(np.array([t0 + 5 * d, t0 + 20 * d, t0 + 60 * d, t0 + 20 * d]), np.array([t0 + 10 * d, t0 + 40 * d]), np.array([3, 3, 3, 0])).tolist(),
-      ["a decode on one side only, or none", GAP, "a decode on one side only, or none", "no decode on any band that day"])
+      ["a decode on one side only, or none", GAP, "a decode on one side only, or none", "24-hour decode count missing or 0"])
 
 # ---- the decision ----
 v = lambda *n: dict(zip((Q.QUIET, Q.THIS, Q.UNSURE), n))
