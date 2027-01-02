@@ -172,7 +172,7 @@ def dc4_of(out, sha):
 def counted(out, reads, sha, first):
     """What a month's counts are made from: any change of it makes them again, by hand, in a new folder."""
     files = [*(f"{reads}/read1/{d}.json" for d in H.days_of(first)), f"{reads}/sites-of-receivers.parquet", f"{out}/dc4/{first:%Y-%m}.parquet"]
-    return {"extract": sha, "code": manifest.sha256_file(__file__), "inputs": hashlib.sha256("".join(manifest.sha256_file(f) for f in files).encode()).hexdigest()}
+    return {"extract": sha, "code": manifest.sha256_file(__file__) + C.judged_by(), "inputs": hashlib.sha256("".join(manifest.sha256_file(f) for f in files).encode()).hexdigest()}
 
 
 def month_done(out, reads, sha, first):
@@ -197,13 +197,13 @@ def count(out, reads, extract, sha):
         name = out / "counts" / f"{first:%Y-%m}"
         if month_done(out, reads, sha, first):
             continue
-        files, trials, hours, gens, daily, whole, sites, far, clock, made = H.month_files(extract, sha, first), [], [], [], [], [], [], [], [], []
+        files, trials, hours, gens, daily, whole, sites, far, clock, sides, made = H.month_files(extract, sha, first), [], [], [], [], [], [], [], [], [], []
         for f, n in files:
             day = Path(f).stem
             if not n:
                 continue
             db.execute(f"""CREATE OR REPLACE TEMP TABLE t AS SELECT rx_device AS device, band, segment::VARCHAR AS segment, epoch(cycle)::BIGINT AS time, hour(cycle)::INTEGER AS hour, mode::VARCHAR AS mode, state::VARCHAR AS state, evidence_receivers AS others,
-                {bin_sql('distance_km', KM)} AS km_from, distance_km AS km, mid_elevation AS sun, rx_generation::VARCHAR AS generation FROM read_parquet(?)""", [f])
+                coalesce({bin_sql('distance_km', KM)}, -1) AS km_from, distance_km AS km, mid_elevation AS sun, rx_generation::VARCHAR AS generation FROM read_parquet(?)""", [f])
             total = dict(db.execute("SELECT state, count(*) FROM t GROUP BY 1").fetchall())
             if {k: total.get(k, 0) for k in ("decoded", "not_decoded", "unknown")} != {k: m["per_day"][day][k] for k in ("decoded", "not_decoded", "unknown")}:
                 raise R.Refused(f"{day}: not the manifest's trials")
@@ -228,10 +228,12 @@ def count(out, reads, extract, sha):
                 raise R.Refused(f"{day}: {want:,} trials, {have:,} after the joins")
             gens.append(db.execute("""SELECT t.band, t.mode, CASE WHEN g.device IS NULL THEN t.generation ELSE 'unknown' END AS generation, t.state, count(*)::BIGINT AS n
                 FROM t LEFT JOIN (SELECT device, hour, side FROM read_parquet(?) WHERE known >= 2) g ON g.device = t.device AND g.hour = t.hour AND g.side = CASE WHEN t.mode LIKE 'WSPR%' THEN 'wspr' ELSE 'fst4w' END GROUP BY ALL""", [str(reads / f"read1/{day}.generations.parquet")]).df())      # rule G: two in the receiver's hour, this trial's own decode included
+            sides.append(db.execute("""SELECT p.side, least(coalesce(g.known, 0), 2)::INTEGER AS generations, count(*)::BIGINT AS receiver_hours FROM (SELECT DISTINCT device, hour, CASE WHEN mode LIKE 'WSPR%' THEN 'wspr' ELSE 'fst4w' END AS side FROM t) p
+                LEFT JOIN read_parquet(?) g ON g.device = p.device AND g.hour = p.hour AND g.side = p.side GROUP BY ALL""", [str(reads / f"read1/{day}.generations.parquet")]).df())      # a receiver with trials and no decode has none
             clock.append(db.execute(f"SELECT DISTINCT time // 3600 AS at FROM t WHERE mode = 'WSPR-2'").df())
             daily.append(db.execute(f"SELECT '{day}' AS day, band, count(DISTINCT device) AS receivers, count(DISTINCT time) AS cycles, count(*)::BIGINT AS trials, count(*) FILTER (state = 'decoded')::BIGINT AS decoded FROM t WHERE mode = 'WSPR-2' GROUP BY ALL").df())
             whole.append(db.execute(f"SELECT '{day}' AS day, count(DISTINCT device) AS receivers, count(DISTINCT time) AS cycles FROM t WHERE mode = 'WSPR-2'").df())
-        for k, v in (("trials", trials), ("hours", hours), ("generations", gens), ("daily", daily), ("days", whole), ("sites", sites), ("far", far), ("clock", clock)):
+        for k, v in (("trials", trials), ("hours", hours), ("generations", gens), ("daily", daily), ("days", whole), ("sites", sites), ("far", far), ("clock", clock), ("sides", sides)):
             if v:
                 v = pd.concat(v)
                 by, add = [c for c in v.columns if c not in ("n", "receiver_hours", "receivers", "cycles", "trials", "decoded")], [c for c in v.columns if c in ("n", "receiver_hours", "receivers", "cycles", "trials", "decoded")]
@@ -259,7 +261,7 @@ def fall(early, late):
         e, l = keep(e), keep(l)
         rows.append({"step": name, "early": heard(e), "late": heard(l)})
     mix = ["band", "km_from", "light", "others"]
-    known = lambda t: t[t.state != "unknown"].assign(d=lambda x: x.n * (x.state == "decoded")).groupby(mix)[["n", "d"]].sum()
+    known = lambda t: t[t.state != "unknown"].assign(d=lambda x: x.n * (x.state == "decoded")).fillna({"km_from": -1}).groupby(mix)[["n", "d"]].sum()      # -1: the distance isn't known
     both = known(e).join(known(l), lsuffix="_e", rsuffix="_l", how="left")
     use = both[both.n_l > 0]
     weigh = lambda c: float((use.n_e * use[f"d_{c}"] / use[f"n_{c}"]).sum() / use.n_e.sum()) if len(use) else None
@@ -427,9 +429,11 @@ def report(out, reads, long_record, long_sha, extract, sha):
     res["Q2 WsprDaemon decodes WSPRnet lacks"] = {"share, by band and month": [[m, b, round(s, 5)] for (m, b), s in rates.items()], "minutes 0 to 9 apart": db.execute("SELECT day[:7] AS month, band, early, listening, sum(n)::BIGINT AS decodes, sum(missing)::BIGINT AS missing FROM u0 GROUP BY ALL ORDER BY ALL").df().to_dict("records"),
         "before 2020-06": "unknown: no second record", "rule W: over 5 %": sorted(over), "to KI7MT: over a tenth of a band's year": sorted((y, b, round(c / year[y, b], 4)) for (y, b), c in cut.items() if c > W_MOST * year[y, b])}
     gaps, daily = table(db, read["gaps"][0]), every("daily")
-    net = db.execute("SELECT day::VARCHAR AS day, max(receivers) AS receivers, max(cycles) AS cycles FROM read_csv(?) GROUP BY ALL", [old["network"]]).df()
+    net = db.execute("SELECT day::VARCHAR AS day, band, segment::VARCHAR AS segment, receivers, cycles FROM read_csv(?)", [old["network"]]).df()
+    day_of = dt.date.fromisoformat
+    each = [{"band": int(b), "segment": s, "from": f.day.min(), "to": f.day.max(), "days": thin(f, gaps, ("wspr",), day_of(f.day.min()), day_of(f.day.max()))} for (b, s), f in net.groupby(["band", "segment"])]      # its receivers are counted band by band, so they can't be added up
     hours = db.execute("SELECT DISTINCT epoch(cycle)::BIGINT // 3600 FROM read_parquet(?)", [old["rows"]]).fetchall()
-    found = {"Tier A": {"thin days": thin(every("days"), gaps), "hours with nothing": empty_hours(every("clock")["at"], gaps)}, "long record": {"thin days": thin(net, gaps, ("wspr",), C.L.FIRST), "hours with nothing": empty_hours([h for h, in hours], gaps, ("wspr",), C.L.FIRST)}}
+    found = {"Tier A": {"thin days": thin(every("days"), gaps), "hours with nothing": empty_hours(every("clock")["at"], gaps)}, "long record": {"thin days, by band": each, "hours with nothing": empty_hours([h for h, in hours], gaps, ("wspr",), C.L.FIRST)}}
     res["Q3 gaps and rejects"] = {"gap register": gaps.assign(hours=(gaps.end - gaps.start) / 3600).groupby(["feed", "substream", "state", "reason"]).hours.agg(["sum", "size"]).reset_index().to_dict("records"), "its intervals that aren't observed": [{"feed": g.feed, "substream": g.substream, "from": utc(g.start), "to": utc(g.end), "state": g.state, "reason": g.reason} for g in gaps[gaps.state != "observed"].itertuples()], **found,
         "rejects": db.execute("SELECT source, rule, band, month, sum(n)::BIGINT AS n FROM read_parquet(?) GROUP BY ALL ORDER BY ALL", [read["rejects"]]).df().to_dict("records")}
     wrong, part = [], lambda f, those: round(float(f.n[those.reindex(f.index)].sum() / f.n.sum()), 5) if f.n.sum() else "unknown"
@@ -441,7 +445,7 @@ def report(out, reads, long_record, long_sha, extract, sha):
     res["Q5 DC5's errors"] = "unknown: no transmitter with an independent record of when it sent"
     w = db.execute("SELECT band, state, found, extract_says_two, written, no_sender, stations, squares, sum(n)::BIGINT AS n FROM read_parquet(?) GROUP BY ALL", [read["read2"]]).df()
     two = w[w.found & w.extract_says_two]
-    res["Q6 who the two are"] = {"not found by their code": int(w.n[~w.found].sum()), "trials": int(w.n.sum()), "counted again, not two by the same rule": int(two.n[~two.written].sum()), "two by the same rule, where the extract says one": int(w.n[w.found & w.written & ~w.extract_says_two].sum()), "of those passing DC5, share that would fail": [{"band": int(b), "state": s, "trials": int(g.n.sum()), **{k: round(float(g.n[~g[k]].sum() / g.n.sum()), 5) for k in ("no_sender", "stations", "squares")}}
+    res["Q6 who the two are"] = {"not found by their code": int(w.n[~w.found].sum()), "trials": int(w.n.sum()), "counted again, not two by the same rule": int(two.n[~two.written].sum()), "two by the same rule, where the extract says one": int(w.n[w.found & w.written & ~w.extract_says_two].sum()), "of those passing DC5, share that would fail": [{"band": int(b), "state": s, "trials": int(g.n.sum()), **{k: part(g[g[k].notna()], g[k] == False) for k in ("no_sender", "stations", "squares")}, "squares, can't be told": int(g.n[g.squares.isna()].sum())}
         for (b, s), g in two.groupby(["band", "state"])]}
     res["Q7 what the two-receiver rule leaves out"] = {"Tier A": {k: [{k: v.item() if hasattr(v, "item") else v, "share": round(float(g.n[g.others == 1].sum() / g.n.sum()), 5), "trials": int(g.n.sum())} for v, g in t.groupby(k)] for k in ("band", "km_from", "hour")},
         "the long record, decodes": db.execute("SELECT day[:4] AS year, band, km_from, sum(decodes) FILTER (others < 2)::BIGINT AS left_out, sum(decodes)::BIGINT AS decodes FROM read_parquet(?) GROUP BY ALL ORDER BY ALL", [read["read3"]]).df().fillna(0).to_dict("records"),
@@ -450,7 +454,7 @@ def report(out, reads, long_record, long_sha, extract, sha):
     g = every("generations")
     res["Q8 decoder generation"] = {"share of trials unknown, by outcome": [{"mode": w, "band": int(b), "month": m, "state": s, "unknown": round(float(x.n[x.generation == "unknown"].sum() / x.n.sum()), 5), "trials": int(x.n.sum())} for (w, b, m, s), x in g.groupby(["mode", "band", "month", "state"])],
         "trials by generation and outcome": g.groupby(["mode", "generation", "state"]).n.sum().reset_index().to_dict("records"),
-        "receiver-hours": db.execute("SELECT side, least(known, 2) AS generations, count(*) AS receiver_hours FROM read_parquet(?) GROUP BY ALL ORDER BY ALL", [read["generations"]]).df().to_dict("records")}
+        "receiver-hours with trials, by generations known (2: two or more)": every("sides").groupby(["side", "generations"]).receiver_hours.sum().reset_index().to_dict("records")}
     db.execute("CREATE TABLE flux AS SELECT strftime(cycle, '%Y-%m-%d') AS day, avg(sfi_observed) AS f FROM read_parquet(?) GROUP BY 1", [old["solar"]])
     res["Q9 coverage"] = {"Tier A, trials": coverage(db, daily[["day", "band", "trials"]].rename(columns={"trials": "n"}), C.FIRST, C.LAST),
         "long record, decodes": coverage(db, db.execute("SELECT day::VARCHAR AS day, band, sum(decodes)::BIGINT AS n FROM read_csv(?) GROUP BY ALL", [old["network"]]).df(), C.L.FIRST, C.LAST)}

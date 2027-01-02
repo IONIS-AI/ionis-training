@@ -226,15 +226,26 @@ def made_from(extract, sha):
     return m
 
 
-def same_inputs(out, extract, sealed):
-    """A folder holds the reads of one set of queries, one extract and one sealed list."""
-    now, f = {"queries": MADE_BY, "extract": extract, "sealed": sealed}, Path(out) / "inputs.json"
+READ_FROM = ("silver", "silver_rejects", "wsprdaemon_link", "wsprdaemon_silver", "wsprdaemon_silver_rejects")
+
+
+def source(client, reg):
+    """What the server's tables are now: each one's identity, which a rebuild changes, and its rows; and the receivers' registry. A look at the catalogue: no table is read."""
+    got = {n: [str(u), int(k)] for n, u, k in client.query("SELECT name, uuid, total_rows FROM system.tables WHERE database = 'wspr' AND name IN {names:Array(String)}", parameters={"names": list(READ_FROM)}).result_rows}
+    if set(got) != set(READ_FROM):
+        raise R.Refused("a table to read isn't there")
+    return {**got, "receivers": hashlib.sha256(repr(sorted(map(tuple, reg.device))).encode()).hexdigest()}
+
+
+def same_inputs(out, extract, sealed, tables=None):
+    """A folder holds the reads of one set of queries, one extract, one sealed list and one state of the server's tables."""
+    now, f = {"queries": MADE_BY, "extract": extract, "sealed": sealed, "tables": tables}, Path(out) / "inputs.json"
     if not f.exists():
         if any((Path(out) / "read1").glob("*")):
             raise R.Refused("reads here, and no record of what made them")
         f.write_text(json.dumps(now))
     if json.loads(f.read_text()) != now:
-        raise R.Refused("the reads here are of other queries, another extract or another sealed list. Use a new folder")
+        raise R.Refused("the reads here are of other queries, another extract, another sealed list or other tables. Use a new folder")
 
 
 # ---- the reads ----
@@ -300,6 +311,8 @@ def finished(out):
     t = done(Path(out) / "trial.json")                                 # its note holds the hash of the receivers' sites too
     if not t or not t["passed"] or "sites-of-receivers.parquet" not in t["files"]:
         raise R.Refused("no trial here that passed")
+    if t.get("judged_by") != judged_by():
+        raise R.Refused("the trial was judged by other code. Run it again")
     lack, got = [], {}
     for w in want:
         n, where = done(Path(out) / f"{w}.json"), (Path(out) / w).parent
@@ -472,7 +485,7 @@ def who_they_are(db, rows, trials, target):
     """Counts of WSPR-2 trials by band, state and how many receivers stand behind each, counted four ways. `rows`: ROW records. `trials`: a day of the extract. `target`: [(device, its name's number, its group)].
 
     written: names other than the trial's own, as the extract counts them. no_sender: less those of the sender's own station. stations: station groups, less the sender's and the trial's own.
-    squares: 4-character squares, less the sender's and the trial's own: the lower limit of how many places there are. A trial whose transmission can't be found by its code, or stands for two, is counted apart."""
+    squares: 4-character squares, less the sender's and the trial's own: the lower limit of how many places there are; empty where the sender's square isn't known and it would decide. A trial whose transmission can't be found by its code, or stands for two, is counted apart."""
     db.register("rows0", pd.DataFrame({n: rows[n].astype(str) if n == "square" else rows[n] for n in ROW.names}))
     db.register("target", pd.DataFrame(target, columns=["device", "me", "my_group"]))
     db.execute("CREATE OR REPLACE TEMP TABLE e AS SELECT * FROM rows0 WHERE fst = 0")
@@ -482,7 +495,8 @@ def who_they_are(db, rows, trials, target):
     less = lambda l, *x: f"len(coalesce({l}, [])) - " + " - ".join(f"(CASE WHEN list_contains(coalesce({l}, []), {v}) THEN 1 ELSE 0 END)" for v in x)
     return db.execute(f"""SELECT t.band, t.state::VARCHAR AS state, o.code IS NOT NULL AS found, t.evidence_receivers >= 2 AS extract_says_two, coalesce(({less('o.names', 'g.me')}) = t.evidence_receivers, false) AS same_count,
           coalesce(({less('o.names', 'g.me')}) >= 2, false) AS written, coalesce(({less('o.away', 'g.me')}) >= 2, false) AS no_sender, coalesce(({less('o.stations', 'g.my_group')}) >= 2, false) AS stations,
-          coalesce((len(list_filter(coalesce(o.squares, []), lambda x: x != t.rx_grid AND x != t.tx_grid))) >= 2, false) AS squares, count(*)::BIGINT AS n
+          CASE WHEN o.code IS NULL THEN false WHEN t.tx_grid IS NOT NULL THEN len(list_filter(coalesce(o.squares, []), lambda x: x != t.rx_grid AND x != t.tx_grid)) >= 2
+               WHEN len(list_filter(coalesce(o.squares, []), lambda x: x != t.rx_grid)) = 2 THEN NULL ELSE len(list_filter(coalesce(o.squares, []), lambda x: x != t.rx_grid)) > 2 END AS squares, count(*)::BIGINT AS n
         FROM read_parquet(?) t JOIN target g ON g.device = t.rx_device
         LEFT JOIN only_one o ON o.cycle = epoch(t.cycle)::BIGINT AND o.band = t.band AND o.eu = (t.segment = 'eu')::INT AND o.code = t.tx_code
         WHERE t.mode = 'WSPR-2' AND t.band BETWEEN 102 AND 111 GROUP BY ALL ORDER BY ALL""", [str(trials)]).df()
@@ -576,7 +590,7 @@ def main(argv=None):
         try:
             m = made_from(a.extract, a.extract_sha256)
             reg = Registry(client, a.sealed, a.out, m["sealed_exclusions"]["spec_sha256"])
-            same_inputs(a.out, a.extract_sha256, reg.sealed.checksum)
+            same_inputs(a.out, a.extract_sha256, reg.sealed.checksum, source(client, reg))
             trial(client, reg, a.out, a.extract, a.extract_sha256) if a.step == "trial" else rest(client, reg, a.out, a.extract, a.extract_sha256)
         finally:
             client.close()
@@ -593,7 +607,7 @@ def code_of(*parts):
 def judged_by():
     """The code that decides whether a trial passes: an approval holds only for the code that gave it."""
     from . import completeness
-    return code_of(conditions, shares, usable, planted_site, planted_holds, planted, tier_a_day, completeness.rule_l) + f" {SLOWEST} {BASELINE} {ENOUGH} {completeness.SHARE} {completeness.FEW} {completeness.ON_BAND} {completeness.SIBLING}"
+    return code_of(conditions, shares, usable, planted_site, planted_holds, planted, tier_a_day, completeness.rule_l) + f" {EARLY} {SLOWEST} {BASELINE} {ENOUGH} {completeness.SHARE} {completeness.FEW} {completeness.ON_BAND} {completeness.SIBLING}"
 
 
 # what the saved reads depend on: the queries, and the code that turns their rows into files

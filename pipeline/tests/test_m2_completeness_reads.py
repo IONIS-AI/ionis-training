@@ -163,11 +163,11 @@ def rows(*names):
     return np.array([(CY, 107, 0, 0, 1, 1, c, n, g, q) for n, g, q in names for c in (7, 0)], C.ROW)
 
 
-def four(names, me=2, group=2, rx="FN42", code=7, evidence=2, extra=None):
-    duckdb.execute(f"COPY (SELECT TIMESTAMPTZ '{AT}+00' AS cycle, 50 AS rx_device, 107 AS band, 'main' AS segment, 'WSPR-2' AS mode, {code} AS tx_code, 'EM12' AS tx_grid, '{rx}' AS rx_grid, 'decoded' AS state, {evidence} AS evidence_receivers) TO '{tmp}/t.parquet' (FORMAT parquet)")
+def four(names, me=2, group=2, rx="FN42", code=7, evidence=2, extra=None, sender="'EM12'"):
+    duckdb.execute(f"COPY (SELECT TIMESTAMPTZ '{AT}+00' AS cycle, 50 AS rx_device, 107 AS band, 'main' AS segment, 'WSPR-2' AS mode, {code} AS tx_code, {sender}::VARCHAR AS tx_grid, '{rx}' AS rx_grid, 'decoded' AS state, {evidence} AS evidence_receivers) TO '{tmp}/t.parquet' (FORMAT parquet)")
     x = rows(*names)
     got = C.who_they_are(C.duck(), x if extra is None else np.concatenate([x, extra]), tmp / "t.parquet", [(50, me, group)])
-    return [bool(v) for v in got.iloc[0][["found", "same_count", "written", "no_sender", "stations", "squares"]]]
+    return [None if pd.isna(v) else bool(v) for v in got.iloc[0][["found", "same_count", "written", "no_sender", "stations", "squares"]]]
 
 
 me, far, near = (2, 2, "FN42"), (3, 3, "IO91"), (4, 4, "JN58")
@@ -177,6 +177,7 @@ check("the two are one station", four([me, far, (4, 3, "IO91")]), [True, True, T
 check("one of them is at the trial's own station", four([me, far, (4, 2, "JN58")]), [True, True, True, True, False, True])
 check("two stations in one square", four([me, far, (4, 4, "IO91")]), [True, True, True, True, True, False])
 check("the trial's own name never counts, decoded or not", (four([me, far], evidence=1)[1:3], four([far, near])[1:3]), ([True, False], [True, True]))
+check("the sender's square unknown: three others are enough, two can't be told, one is too few", [four(x, sender="NULL")[5] for x in ([me, far, near, (6, 6, "EM12")], [me, far, near], [me, far])], [True, None, False])
 check("a transmission its code doesn't find is apart", four([me, far, near], code=8)[0], False)
 twin = rows(far)
 twin["tx"] = 99
@@ -242,7 +243,11 @@ refused("the rest after a trial other code judged", lambda: C.rest(None, None, t
 (tmp / "in/trial.json").unlink()
 refused("a folder without its trial", lambda: C.finished(tmp / "in"), "no trial here that passed")
 (tmp / "in/sites-of-receivers.parquet").write_text("x")
-C.note(tmp / "in/trial.json", {"passed": True}, [tmp / "in/sites-of-receivers.parquet"])
+C.note(tmp / "in/trial.json", {"passed": True, "judged_by": C.judged_by()}, [tmp / "in/sites-of-receivers.parquet"])
+was, C.EARLY = C.EARLY, C.EARLY[:1] * 2
+refused("a trial judged with other minutes left out", lambda: C.finished(tmp / "in"), "judged by other code")
+C.EARLY = was
+refused("tables rebuilt since", lambda: C.same_inputs(tmp / "in", "x", "s", {"silver": ["new", 1]}), "other tables")
 refused("a folder with reads missing", lambda: C.finished(tmp / "in"), f"are missing, the first read1/{C.READ1[0]}")
 
 
@@ -253,6 +258,10 @@ class Server:
         return NS(result_rows=[])
 
 
+reg = NS(device=[("S1", "A", "EM12", 71)])
+cat = lambda uuid, n=5: NS(query=lambda *a, **k: NS(result_rows=[(t, uuid, 7) for t in C.READ_FROM[:n]]))
+check("a rebuilt table isn't the same source", (C.source(cat("a"), reg) == C.source(cat("a"), reg), C.source(cat("a"), reg) == C.source(cat("b"), reg)), (True, False))
+refused("a table gone", lambda: C.source(cat("a", 4), reg), "isn't there")
 left, slept = [30, 30, 20, 0], []
 C.pause, C.time.sleep = lambda now=None: left.pop(0) if left else 0, slept.append
 g = C.Paced(Server(), C.RUN, dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1), C.LIMITS, tmp / "stop")

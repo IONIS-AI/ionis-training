@@ -88,6 +88,8 @@ f = K.fall(t(*cell(40, 100), *cell(10, 100, band=111)), t(*cell(4, 10), *cell(19
 check("a fall that is all mix", (round(f["steps"][-1]["accounts_for"], 6), round(f["unexplained"], 6), f["to_ki7mt"]), (0.135, 0, False))
 f = K.fall(good, t(*cell(10, 100)))
 check("a fall nothing explains goes to KI7MT", (round(f["unexplained"], 6), f["to_ki7mt"]), (0.1, True))
+far_off = lambda heard: t(*cell(20, 100), *cell(heard, 100)).assign(km_from=[0.0, 0.0, None, None])
+check("a fall among trials with no distance isn't taken for mix", round(K.fall(far_off(20), far_off(0))["unexplained"], 6), 0.1)
 check("unknown trials have no share", K.heard(t(*cell(20, 100), (107, 0, "day", 2, 0, 0, "unknown", 900))), 0.2)
 
 # ---- 10 m ----
@@ -173,10 +175,10 @@ for d in days:
     ten_m = [(1, 105, "main", "WSPR-2", h, 0, 40, 40, 0, 0, str(d)) for h in hr]      # a band with no trials
     C.put(pd.DataFrame([(a, 107, "main", "WSPR-2", h, 0, 60, 50, 0, 10 if lose and a == 1 else 0, str(d)) for a in (1, 2, 3) for h in hr] + ten_m, columns=["site", "band", "segment", "mode", "hour", "early", "n", "linked", "other_form", "lost", "day"]), reads / f"read1/{d}.sites.parquet")
     C.put(pd.DataFrame([(a, a, 107, "main", "WSPR-2", h, 0, 50, str(d)) for a in (1, 2, 3) for h in hr], columns=["device", "site", "band", "segment", "mode", "hour", "early", "n", "day"]), reads / f"read1/{d}.devices.parquet")
-    C.put(pd.DataFrame([(a, h, "wspr", 1 + (h == 3), 0, 50, str(d)) for a in (1, 2, 3) for h in hr], columns=["device", "hour", "side", "known", "without", "n", "day"]), reads / f"read1/{d}.generations.parquet")
+    C.put(pd.DataFrame([(a, h, "wspr", 1 + (h == 3), 0, 50, str(d)) for a in (1, 2, 3) for h in hr if (a, h) != (1, 5)], columns=["device", "hour", "side", "known", "without", "n", "day"]), reads / f"read1/{d}.generations.parquet")
     C.put(pd.DataFrame([(a, 107, "main", h, 0, 1, 50, 4, str(d)) for a in (1, 2, 3) for h in hr], columns=["site", "band", "segment", "hour", "early", "listening", "n", "missing", "day"]), reads / f"read1/{d}.uploads.parquet")
 C.READ1, C.READ2, C.READ3, C.reject_months = days, days[:1], days[:1], lambda: [dt.date(2025, 9, 1)]
-C.note(reads / "trial.json", {"passed": True}, [reads / "sites-of-receivers.parquet"])
+C.note(reads / "trial.json", {"passed": True, "judged_by": C.judged_by()}, [reads / "sites-of-receivers.parquet"])
 (reads / "inputs.json").write_text(json.dumps({"queries": C.MADE_BY, "extract": sha, "sealed": "s"}))
 for d in days:
     C.note(reads / f"read1/{d}.json", {}, [reads / f"read1/{d}.{k}.parquet" for k in C.PARTS])
@@ -235,7 +237,7 @@ one.write_text(kept)
 res = K.report(out, reads, lr, LR, extract, sha)
 check("every question has an answer", sorted(k.split()[0] for k in res), sorted(["Q1", "rule", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10", "Q11"]))
 check("rule W: 8 % missing, and all of the year's rows", (res["Q2 WsprDaemon decodes WSPRnet lacks"]["rule W: over 5 %"], res["Q2 WsprDaemon decodes WSPRnet lacks"]["to KI7MT: over a tenth of a band's year"]), ([("2025-09", 107), ("2025-10", 107)], [("2025", 107, 1.0)]))
-check("who the two are", res["Q6 who the two are"]["of those passing DC5, share that would fail"], [{"band": 107, "state": "decoded", "trials": 100, "no_sender": 0.1, "stations": 0.1, "squares": 0.1}])
+check("who the two are", res["Q6 who the two are"]["of those passing DC5, share that would fail"], [{"band": 107, "state": "decoded", "trials": 100, "no_sender": 0.1, "stations": 0.1, "squares": 0.1, "squares, can't be told": 0}])
 check("the extract's own decision is the base, the differences apart", res["Q6 who the two are"]["two by the same rule, where the extract says one"], 5)
 q1 = defaultdict(int)
 for x in res["Q1 WSPRnet decodes WsprDaemon lacks"]["by band and month"]:
@@ -245,6 +247,7 @@ q8 = defaultdict(int)
 for x in res["Q8 decoder generation"]["trials by generation and outcome"]:
     q8[x["generation"]] += x["n"]
 check("rule G: the hour with two generations is unknown, whatever the trial says", dict(q8), {"unknown": 47520 // 24, "wd-3.1/wspr": 47520 // 24 * 23})
+check("and every receiver-hour with trials is counted", res["Q8 decoder generation"]["receiver-hours with trials, by generations known (2: two or more)"], [{"side": "wspr", "generations": 0, "receiver_hours": 22}, {"side": "wspr", "generations": 1, "receiver_hours": 3 * 22 * 23 - 22}, {"side": "wspr", "generations": 2, "receiver_hours": 3 * 22}])
 q3 = res["Q3 gaps and rejects"]
 check("both records' empty hours are dated", (len(q3["Tier A"]["hours with nothing"]) > 0, q3["long record"]["hours with nothing"][-1]), (True, ("2025-09-21 01:00", "2025-11-16 00:00", "not in it")))
 stay = res["rule L"]["lost decodes that stay, by band and year"]
