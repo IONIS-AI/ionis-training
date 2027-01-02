@@ -177,7 +177,9 @@ for d in days:
     C.put(pd.DataFrame([(a, a, 107, "main", "WSPR-2", h, 0, 50, str(d)) for a in (1, 2, 3) for h in hr], columns=["device", "site", "band", "segment", "mode", "hour", "early", "n", "day"]), reads / f"read1/{d}.devices.parquet")
     C.put(pd.DataFrame([(a, h, "wspr", 1 + (h == 3), 0, 50, str(d)) for a in (1, 2, 3) for h in hr if (a, h) != (1, 5)], columns=["device", "hour", "side", "known", "without", "n", "day"]), reads / f"read1/{d}.generations.parquet")
     C.put(pd.DataFrame([(a, 107, "main", h, 0, 1, 50, 4, str(d)) for a in (1, 2, 3) for h in hr], columns=["site", "band", "segment", "hour", "early", "listening", "n", "missing", "day"]), reads / f"read1/{d}.uploads.parquet")
-C.READ1, C.READ2, C.READ3, C.reject_months = days, days[:1], days[:1], lambda: [dt.date(2025, 9, 1)]
+for k in ("devices", "generations", "uploads"):                       # and a day on which no receiver decoded anything
+    C.put(pd.DataFrame(columns=[]).assign(day=str(days[-1])), reads / f"read1/{days[-1]}.{k}.parquet")
+C.READ1, C.READ2, C.READ3, C.reject_months = days, days[:1], days[:2], lambda: [dt.date(2025, 9, 1)]
 C.note(reads / "trial.json", {"passed": True, "judged_by": C.judged_by()}, [reads / "sites-of-receivers.parquet"])
 (reads / "inputs.json").write_text(json.dumps({"queries": C.MADE_BY, "extract": sha, "sealed": "s"}))
 for d in days:
@@ -193,15 +195,16 @@ def refused(name, f, why):
 
 
 refused("counting with reads missing", lambda: K.count(out, reads, extract, sha), "are missing, the first read2")
-R2, R3 = f"read2/{days[0]}", f"read3/{days[0]}"
+R2, R3, NONE = f"read2/{days[0]}", f"read3/{days[0]}", f"read3/{days[1]}"
+C.put(pd.DataFrame(columns=[]).assign(day=str(days[1])), reads / f"{NONE}.parquet")      # a day with nothing, as it was saved: no columns but the day
 C.put(pd.DataFrame([(107, "decoded", True, True, True, True, True, True, True, 90), (107, "decoded", True, True, True, True, False, False, False, 10), (107, "decoded", True, False, False, True, True, True, True, 5)], columns=["band", "state", "found", "extract_says_two", "same_count", "written", "no_sender", "stations", "squares", "n"]), reads / f"{R2}.parquet")
 C.put(pd.DataFrame([(107, 12, 500, 0, 30, "2012-05-15"), (107, 12, 500, 2, 70, "2012-05-15")], columns=["band", "hour", "km_from", "others", "decodes", "day"]), reads / f"{R3}.parquet")
 C.put(pd.DataFrame([("wsprdaemon_spots", "", T0, T0 + 86400 * 22, "observed", "observed")], columns=["feed", "substream", "start", "end", "state", "reason"]), reads / "read4/gaps.parquet")
 C.put(pd.DataFrame([("silver_rejects", "RULE-1", "x", 107, 5, "2025-09")], columns=["source", "rule", "defect", "band", "n", "month"]), reads / "read4/rejects-2025-09.parquet")
-for x in (R2, R3, "read4/gaps", "read4/rejects-2025-09"):
+for x in (R2, R3, NONE, "read4/gaps", "read4/rejects-2025-09"):
     C.note(reads / f"{x}.json", {})
 refused("a note that vouches for no file", lambda: C.finished(reads), "are missing, the first read2")
-for x in (R2, R3, "read4/gaps", "read4/rejects-2025-09"):
+for x in (R2, R3, NONE, "read4/gaps", "read4/rejects-2025-09"):
     C.note(reads / f"{x}.json", {}, [reads / f"{x}.parquet"])
 shutil.copy(reads / f"{R2}.parquet", reads / "read2/backup.parquet")       # no note names it: never read
 was = (out / "dc4/done.json").read_text()
@@ -246,8 +249,9 @@ check("Q1 holds every band of an hour with trials", dict(q1), {105: 22 * 24 * 40
 q8 = defaultdict(int)
 for x in res["Q8 decoder generation"]["trials by generation and outcome"]:
     q8[x["generation"]] += x["n"]
-check("rule G: an hour with two generations or none known is unknown, whatever the trial says", dict(q8), {"unknown": 47520 // 24 + 47520 // 72, "wd-3.1/wspr": 47520 // 24 * 23 - 47520 // 72})
-check("and every receiver-hour with trials is counted", res["Q8 decoder generation"]["receiver-hours with trials, by generations known (2: two or more)"], [{"side": "wspr", "generations": 0, "receiver_hours": 22}, {"side": "wspr", "generations": 1, "receiver_hours": 3 * 22 * 23 - 22}, {"side": "wspr", "generations": 2, "receiver_hours": 3 * 22}])
+check("rule G: an hour with two generations or none known is unknown, whatever the trial says", dict(q8), {"unknown": 21 * (90 + 30) + 2160, "wd-3.1/wspr": 21 * (2160 - 90 - 30)})
+check("and every receiver-hour with trials is counted", res["Q8 decoder generation"]["receiver-hours with trials, by generations known (2: two or more)"], [{"side": "wspr", "generations": 0, "receiver_hours": 21 + 72}, {"side": "wspr", "generations": 1, "receiver_hours": 21 * (72 - 3 - 1)}, {"side": "wspr", "generations": 2, "receiver_hours": 21 * 3}])
+check("a day of the long record with nothing is named, not shown as 0", res["Q7 what the two-receiver rule leaves out"]["the long record, days with no sample"], [str(days[1])])
 q3 = res["Q3 gaps and rejects"]
 check("both records' empty hours are dated", (len(q3["Tier A"]["hours with nothing"]) > 0, q3["long record"]["hours with nothing"][-1]), (True, ("2025-09-21 01:00", "2025-11-16 00:00", "not in it")))
 every = res["Q1 WSPRnet decodes WsprDaemon lacks"]["over every hour of the sites, trials there or not"]
