@@ -5,6 +5,7 @@
     python -m ionis_extract.long_record solar OUT         solar.py's values for the same cycles
     python -m ionis_extract.long_record months OUT        joins the days and the solar values into one file a month
     python -m ionis_extract.long_record network OUT       stations, squares and decodes for each day and band, before sampling
+    python -m ionis_extract.long_record several OUT E2    where a square counted as one receiver has two or more WsprDaemon devices
     python -m ionis_extract.long_record seal OUT          MANIFEST.json, and the SHA-256 of every file people are given
 
 Tier A needs WsprDaemon's noise records to know who was listening, so it starts in 2023, near a solar maximum. Here
@@ -231,6 +232,20 @@ def main(what, out, part="0/1"):
             f = out / "rows" / f"{m}.parquet"
             c.execute(f"COPY (SELECT r.* EXCLUDE (rx_codes), s.sfi_observed AS sfi, s.kp FROM read_parquet('{out}/days/{m}-*.parquet') r LEFT JOIN read_parquet('{solar}') s USING (cycle) ORDER BY cycle, rx_grid, tx_code, band) TO '{f}' (FORMAT parquet, COMPRESSION zstd)")
             say(m, *c.execute(f"SELECT count(*), round(avg(heard::INT), 4), count(*) FILTER (sfi IS NULL), count(*) FILTER (kp IS NULL) FROM '{f}'").fetchone())
+        return
+    if what == "several":      # `part` is the E2 extract's folder here. A receiver is a callsign in these rows, and a site may run several under one
+        import duckdb
+        c = duckdb.connect()
+        c.execute("SET TimeZone = 'UTC'")
+        c.execute("SET memory_limit = '24GB'")
+        c.execute("CREATE TABLE several (cycle TIMESTAMPTZ, rx_grid VARCHAR, band INTEGER, segment VARCHAR)")
+        for p in sorted(Path(part).glob("tier_a/tier_a/*/*/*.parquet")):
+            day = out / "days" / p.name
+            if p.stem >= "2023-01-16" and day.exists():
+                c.execute(f"""INSERT INTO several SELECT DISTINCT b.cycle, b.rx_grid, b.band, b.segment FROM read_parquet('{day}') b
+                    JOIN (SELECT cycle, rx_grid, band, segment FROM read_parquet('{p}') GROUP BY ALL HAVING count(DISTINCT rx_device) >= 2) a USING (cycle, rx_grid, band, segment) WHERE b.receivers = 1""")
+        c.execute(f"COPY (SELECT * FROM several ORDER BY cycle, rx_grid, band, segment) TO '{out}/several-receivers.parquet' (FORMAT parquet, COMPRESSION zstd)")
+        say(c.execute("SELECT count(*), count(DISTINCT rx_grid) FROM several").fetchone())
         return
     s = Source()
     if what == "solar":
