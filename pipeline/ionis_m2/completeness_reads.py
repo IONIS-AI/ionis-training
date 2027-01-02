@@ -591,8 +591,10 @@ def main(argv=None):
         try:
             m = made_from(a.extract, a.extract_sha256)
             reg = Registry(client, a.sealed, a.out, m["sealed_exclusions"]["spec_sha256"])
-            same_inputs(a.out, a.extract_sha256, reg.sealed.checksum, source(client, reg))
+            same = lambda: same_inputs(a.out, a.extract_sha256, reg.sealed.checksum, source(client, reg))
+            same()
             trial(client, reg, a.out, a.extract, a.extract_sha256) if a.step == "trial" else rest(client, reg, a.out, a.extract, a.extract_sha256)
+            same()                                                     # nothing was rebuilt while it ran
         finally:
             client.close()
     except Exception as e:

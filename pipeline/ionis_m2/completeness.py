@@ -211,6 +211,10 @@ def count(out, reads, extract, sha):
             present = db.execute(f"SELECT DISTINCT '{day}' AS day, t.hour, s.site, t.device, t.band FROM t LEFT JOIN site_of s USING (device) WHERE t.mode = 'WSPR-2'").df()
             if present.site.isna().any():
                 raise R.Refused(f"{day}: a receiver the reads don't know")
+            gens.append(db.execute("""SELECT t.band, t.mode, CASE WHEN g.known = 1 THEN coalesce(t.generation, 'unknown') ELSE 'unknown' END AS generation, t.state, count(*)::BIGINT AS n
+                FROM t LEFT JOIN read_parquet(?) g ON g.device = t.device AND g.hour = t.hour AND g.side = CASE WHEN t.mode LIKE 'WSPR%' THEN 'wspr' ELSE 'fst4w' END GROUP BY ALL""", [str(reads / f"read1/{day}.generations.parquet")]).df())      # rule G: none known in the receiver's hour, or two, this trial's own decode included
+            sides.append(db.execute("""SELECT p.side, least(coalesce(g.known, 0), 2)::INTEGER AS generations, count(*)::BIGINT AS receiver_hours FROM (SELECT DISTINCT device, hour, CASE WHEN mode LIKE 'WSPR%' THEN 'wspr' ELSE 'fst4w' END AS side FROM t) p
+                LEFT JOIN read_parquet(?) g ON g.device = p.device AND g.hour = p.hour AND g.side = p.side GROUP BY ALL""", [str(reads / f"read1/{day}.generations.parquet")]).df())      # a receiver with trials and no decode has none
             if not len(present):
                 continue
             l = rule_l(db, table(db, reads / f"read1/{day}.sites.parquet"), table(db, reads / f"read1/{day}.devices.parquet"), present)
@@ -226,10 +230,6 @@ def count(out, reads, extract, sha):
             want, have = db.execute("SELECT count(*) FROM t WHERE mode = 'WSPR-2'").fetchone()[0], int(trials[-1].n.sum())
             if want != have:
                 raise R.Refused(f"{day}: {want:,} trials, {have:,} after the joins")
-            gens.append(db.execute("""SELECT t.band, t.mode, CASE WHEN g.device IS NULL THEN t.generation ELSE 'unknown' END AS generation, t.state, count(*)::BIGINT AS n
-                FROM t LEFT JOIN (SELECT device, hour, side FROM read_parquet(?) WHERE known >= 2) g ON g.device = t.device AND g.hour = t.hour AND g.side = CASE WHEN t.mode LIKE 'WSPR%' THEN 'wspr' ELSE 'fst4w' END GROUP BY ALL""", [str(reads / f"read1/{day}.generations.parquet")]).df())      # rule G: two in the receiver's hour, this trial's own decode included
-            sides.append(db.execute("""SELECT p.side, least(coalesce(g.known, 0), 2)::INTEGER AS generations, count(*)::BIGINT AS receiver_hours FROM (SELECT DISTINCT device, hour, CASE WHEN mode LIKE 'WSPR%' THEN 'wspr' ELSE 'fst4w' END AS side FROM t) p
-                LEFT JOIN read_parquet(?) g ON g.device = p.device AND g.hour = p.hour AND g.side = p.side GROUP BY ALL""", [str(reads / f"read1/{day}.generations.parquet")]).df())      # a receiver with trials and no decode has none
             clock.append(db.execute(f"SELECT DISTINCT time // 3600 AS at FROM t WHERE mode = 'WSPR-2'").df())
             daily.append(db.execute(f"SELECT '{day}' AS day, band, count(DISTINCT device) AS receivers, count(DISTINCT time) AS cycles, count(*)::BIGINT AS trials, count(*) FILTER (state = 'decoded')::BIGINT AS decoded FROM t WHERE mode = 'WSPR-2' GROUP BY ALL").df())
             whole.append(db.execute(f"SELECT '{day}' AS day, count(DISTINCT device) AS receivers, count(DISTINCT time) AS cycles FROM t WHERE mode = 'WSPR-2'").df())
@@ -337,7 +337,7 @@ def register_says(gaps, feeds, starts, length):
 
 
 def thin(days, gaps, feeds=WD, first=C.FIRST, last=C.LAST):
-    """[(day, what the register says)] of the days with under half the usual receivers or cycles, or none. Usual: the higher of the medians of the 60 days before and the 60 after, so a loss of up to two months can't pass for usual."""
+    """[(day, what the register says)] of the days with under half the usual receivers or cycles, or none. Usual: the higher of the medians of the 60 days before and the 60 after, so a loss of up to two months can't pass for usual, or of one month at either end of the record, where one side is missing."""
     d = days.set_index("day")[["receivers", "cycles"]].astype(float)
     d.index = pd.to_datetime(d.index)
     d = d.reindex(pd.date_range(first, last), fill_value=0)
@@ -412,7 +412,8 @@ def report(out, reads, long_record, long_sha, extract, sha):
         db.execute(f"""INSERT INTO q1 SELECT day, hour, site, band, sum(n), sum(linked), sum(other_form), sum(lost), NULL FROM read_parquet(?) WHERE mode IN ('WSPR-2', 'unknown') AND {C.usable()}
             AND (day, site) IN (SELECT DISTINCT day, site FROM read_parquet(?)) GROUP BY ALL""", [before, [f.replace(".sites.", ".devices.") for f in before]])
     day = "FROM q1 WHERE true"
-    res["Q1 WSPRnet decodes WsprDaemon lacks"] = {"by band and month": db.execute(f"SELECT day[:7] AS month, band, sum(decodes)::BIGINT AS decodes, sum(linked)::BIGINT AS linked, sum(other_form)::BIGINT AS other_form, sum(lost)::BIGINT AS lost {day} GROUP BY ALL ORDER BY ALL").df().to_dict("records"),
+    whole = db.execute(f"SELECT day[:4] AS year, band, sum(n)::BIGINT AS decodes, sum(lost)::BIGINT AS lost, round(sum(lost) / sum(n), 5) AS share FROM read_parquet(?) WHERE mode IN ('WSPR-2', 'unknown') AND {C.usable()} GROUP BY ALL ORDER BY ALL", [read["sites"]]).df().to_dict("records")
+    res["Q1 WSPRnet decodes WsprDaemon lacks"] = {"which is which": "from 2023, 'by band and month' and the rest hold only hours with trials at the site: a loss there is a false not-heard. 'over every hour' adds the hours with none: a loss there is missing coverage", "over every hour of the sites, trials there or not": whole, "by band and month": db.execute(f"SELECT day[:7] AS month, band, sum(decodes)::BIGINT AS decodes, sum(linked)::BIGINT AS linked, sum(other_form)::BIGINT AS other_form, sum(lost)::BIGINT AS lost {day} GROUP BY ALL ORDER BY ALL").df().to_dict("records"),
         "by site and month": db.execute(f"SELECT day[:7] AS month, site, sum(decodes)::BIGINT AS decodes, sum(lost)::BIGINT AS lost {day} GROUP BY ALL ORDER BY ALL").df().to_dict("records"),
         "by hour": db.execute(f"SELECT hour, sum(decodes)::BIGINT AS decodes, sum(lost)::BIGINT AS lost {day} GROUP BY ALL ORDER BY ALL").df().to_dict("records"),
         "by day, the known periods": db.execute(f"SELECT day, sum(decodes)::BIGINT AS decodes, sum(lost)::BIGINT AS lost {day} AND (day BETWEEN '2024-05-11' AND '2024-12-06' OR day BETWEEN '2025-02-28' AND '2025-03-06' OR day BETWEEN '2025-04-08' AND '2025-05-21') GROUP BY ALL ORDER BY ALL").df().to_dict("records")}

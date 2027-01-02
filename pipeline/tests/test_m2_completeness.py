@@ -246,10 +246,12 @@ check("Q1 holds every band of an hour with trials", dict(q1), {105: 22 * 24 * 40
 q8 = defaultdict(int)
 for x in res["Q8 decoder generation"]["trials by generation and outcome"]:
     q8[x["generation"]] += x["n"]
-check("rule G: the hour with two generations is unknown, whatever the trial says", dict(q8), {"unknown": 47520 // 24, "wd-3.1/wspr": 47520 // 24 * 23})
+check("rule G: an hour with two generations or none known is unknown, whatever the trial says", dict(q8), {"unknown": 47520 // 24 + 47520 // 72, "wd-3.1/wspr": 47520 // 24 * 23 - 47520 // 72})
 check("and every receiver-hour with trials is counted", res["Q8 decoder generation"]["receiver-hours with trials, by generations known (2: two or more)"], [{"side": "wspr", "generations": 0, "receiver_hours": 22}, {"side": "wspr", "generations": 1, "receiver_hours": 3 * 22 * 23 - 22}, {"side": "wspr", "generations": 2, "receiver_hours": 3 * 22}])
 q3 = res["Q3 gaps and rejects"]
 check("both records' empty hours are dated", (len(q3["Tier A"]["hours with nothing"]) > 0, q3["long record"]["hours with nothing"][-1]), (True, ("2025-09-21 01:00", "2025-11-16 00:00", "not in it")))
+every = res["Q1 WSPRnet decodes WsprDaemon lacks"]["over every hour of the sites, trials there or not"]
+check("and the loss over every hour stands beside it", [(x["band"], x["decodes"]) for x in every], [(105, 22 * 24 * 40), (107, 22 * 24 * 60 * 3)])
 stay = res["rule L"]["lost decodes that stay, by band and year"]
 check("the lost hours are out of what stays", stay, [{"year": "2025", "band": 107, "decodes": 3 * 24 * 22 * 60 - 24 * 60, "lost": 0, "share": 0.0}])
 q9 = res["Q9 coverage"]["Tier A, trials"]
