@@ -218,7 +218,11 @@ C.note(tmp / "trial.json", {"passed": False})
 refused("the rest after one that failed", lambda: C.rest(None, None, tmp, None, None), "no trial here that passed")
 (tmp / "x.json").write_text('{"made_by": "other"}')
 refused("a day made by other queries", lambda: C.done(tmp / "x.json"), "other queries")
-refused("a name that would break the list", lambda: C.tsv([("A\tB",)]), "tab")
+import subprocess  # noqa: E402
+odd = ["A\tB", "A\\B", "A\nB", "A\rB", "A\0B", "\\N", "K1A/P", ""]
+back = subprocess.run(["clickhouse", "local", "--input-format", "TSV", "--structure", "i UInt32, call String", "-q", "SELECT i, hex(call) FROM table ORDER BY i FORMAT TSV"], input=C.tsv(list(enumerate(odd))), capture_output=True, check=True).stdout.decode()
+check("the server reads every damaged name back as it is", [bytes.fromhex(x.split("\t")[1]).decode() for x in back.splitlines()], odd)
+check("an ordinary list is written as before", C.tsv([("K1A", 5), ("K1B/P", 6)]), b"K1A\t5\nK1B/P\t6")
 from types import SimpleNamespace as NS  # noqa: E402
 res = lambda rows: NS(result_rows=rows, column_names=["source", "n"], column_types=[NS(name="LowCardinality(String)"), NS(name="UInt64")])
 for i, x in enumerate(([], [("a", 3)])):

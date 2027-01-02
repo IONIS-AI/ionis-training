@@ -199,11 +199,12 @@ class Registry:
         return self.bases.setdefault(base(call), len(self.bases) + 1)
 
 
+TSV = str.maketrans({"\\": "\\\\", "\t": "\\t", "\n": "\\n", "\r": "\\r", "\0": "\\0"})
+
+
 def tsv(rows):
-    bad = [x for r in rows for x in r if isinstance(x, str) and any(c in x for c in "\t\n\\")]
-    if bad:
-        raise R.Refused(f"{len(bad)} names hold a tab, a line end or a backslash")
-    return "\n".join("\t".join(map(str, r)) for r in rows).encode()
+    """Rows as the server reads them back. A damaged name can hold a tab, a line end or a backslash: each goes out as ClickHouse's TSV writes it."""
+    return "\n".join("\t".join(str(x).translate(TSV) for x in r) for r in rows).encode()
 
 
 def lists(reg, calls, who=False):
