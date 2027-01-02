@@ -56,8 +56,8 @@ def rule_l(db, sites, devices, present, held=()):
       h AS (SELECT p.day, p.hour, p.site, coalesce(sum(u.n), 0) AS n, coalesce(sum(u.lost), 0) AS lost FROM (SELECT DISTINCT day, hour, site FROM present) p LEFT JOIN u USING (day, hour, site) GROUP BY ALL),
       pooled AS (SELECT day, sum(lost) > {SHARE} * sum(n) AS over FROM h WHERE n > 0 AND site NOT IN (SELECT site FROM held) GROUP BY day),
       k AS (SELECT p.day, p.hour, p.site, p.device, coalesce(sum(d.n), 0) AS n FROM (SELECT DISTINCT day, hour, site, device FROM present) p
-            LEFT JOIN (SELECT day, hour, device, sum(n) AS n FROM d0 WHERE mode = 'WSPR-2' GROUP BY ALL) d USING (day, hour, device) GROUP BY ALL),
-      most AS (SELECT day, hour, site, max(n) FILTER (device != 0) AS n, count(DISTINCT device) AS receivers FROM (SELECT * FROM k UNION ALL SELECT day, hour, site, device, sum(n) FROM d0 WHERE mode = 'WSPR-2' GROUP BY ALL) GROUP BY ALL)      -- a receiver with decodes and no trials is there too; 0 is every one the registry hasn't, so it never makes the 20
+            LEFT JOIN (SELECT day, hour, device, sum(n) AS n FROM d0 WHERE mode = 'WSPR-2' AND {C.usable()} GROUP BY ALL) d USING (day, hour, device) GROUP BY ALL),
+      most AS (SELECT day, hour, site, max(n) FILTER (device != 0) AS n, count(DISTINCT device) AS receivers FROM (SELECT * FROM k UNION ALL SELECT day, hour, site, device, sum(n) FILTER ({C.usable()}) FROM d0 WHERE mode = 'WSPR-2' GROUP BY ALL) GROUP BY ALL)      -- a receiver with decodes and no trials is there too; 0 is every one the registry hasn't, so it never makes the 20
       SELECT p.day, p.hour, p.site, p.device, p.band,
         CASE WHEN h.lost >= {FEW} AND h.lost > {SHARE} * h.n THEN 1 WHEN u.n >= {ON_BAND} AND u.lost >= {FEW} AND u.lost > {SHARE} * u.n THEN 2 WHEN k.n = 0 AND most.n >= {SIBLING} THEN 3
              WHEN h.n = 0 AND coalesce(pooled.over, true) THEN 4 WHEN h.n = 0 THEN 5 ELSE 0 END::UTINYINT AS reason, coalesce(u.n, 0)::INTEGER AS on_band, h.n::INTEGER AS at_site, most.receivers = 1 AS alone
@@ -197,7 +197,7 @@ def count(out, reads, extract, sha):
         name = out / "counts" / f"{first:%Y-%m}"
         if month_done(out, reads, sha, first):
             continue
-        files, trials, hours, gens, daily, whole, sites, far, made = H.month_files(extract, sha, first), [], [], [], [], [], [], [], []
+        files, trials, hours, gens, daily, whole, sites, far, clock, made = H.month_files(extract, sha, first), [], [], [], [], [], [], [], [], []
         for f, n in files:
             day = Path(f).stem
             if not n:
@@ -226,14 +226,16 @@ def count(out, reads, extract, sha):
             want, have = db.execute("SELECT count(*) FROM t WHERE mode = 'WSPR-2'").fetchone()[0], int(trials[-1].n.sum())
             if want != have:
                 raise R.Refused(f"{day}: {want:,} trials, {have:,} after the joins")
-            gens.append(db.execute("SELECT band, mode, generation, state, count(*)::BIGINT AS n FROM t GROUP BY ALL").df())
+            gens.append(db.execute("""SELECT t.band, t.mode, CASE WHEN g.device IS NULL THEN t.generation ELSE 'unknown' END AS generation, t.state, count(*)::BIGINT AS n
+                FROM t LEFT JOIN (SELECT device, hour, side FROM read_parquet(?) WHERE known >= 2) g ON g.device = t.device AND g.hour = t.hour AND g.side = CASE WHEN t.mode LIKE 'WSPR%' THEN 'wspr' ELSE 'fst4w' END GROUP BY ALL""", [str(reads / f"read1/{day}.generations.parquet")]).df())      # rule G: two in the receiver's hour, this trial's own decode included
+            clock.append(db.execute(f"SELECT DISTINCT time // 3600 AS at FROM t WHERE mode = 'WSPR-2'").df())
             daily.append(db.execute(f"SELECT '{day}' AS day, band, count(DISTINCT device) AS receivers, count(DISTINCT time) AS cycles, count(*)::BIGINT AS trials, count(*) FILTER (state = 'decoded')::BIGINT AS decoded FROM t WHERE mode = 'WSPR-2' GROUP BY ALL").df())
             whole.append(db.execute(f"SELECT '{day}' AS day, count(DISTINCT device) AS receivers, count(DISTINCT time) AS cycles FROM t WHERE mode = 'WSPR-2'").df())
-        for k, v in (("trials", trials), ("hours", hours), ("generations", gens), ("daily", daily), ("days", whole), ("sites", sites), ("far", far)):
+        for k, v in (("trials", trials), ("hours", hours), ("generations", gens), ("daily", daily), ("days", whole), ("sites", sites), ("far", far), ("clock", clock)):
             if v:
                 v = pd.concat(v)
                 by, add = [c for c in v.columns if c not in ("n", "receiver_hours", "receivers", "cycles", "trials", "decoded")], [c for c in v.columns if c in ("n", "receiver_hours", "receivers", "cycles", "trials", "decoded")]
-                if k not in ("sites", "far"):
+                if k not in ("sites", "far", "clock"):
                     v = v.groupby(by, dropna=False)[add].sum().reset_index()
                 C.put(v.assign(month=f"{first:%Y-%m}"), f"{name}.{k}.parquet")
                 made.append(Path(f"{name}.{k}.parquet"))
@@ -311,19 +313,50 @@ def second_way(ten, far):
 
 
 # ---- the report ----
-def thin(days, gaps):
-    """Days when the extract has under half the receivers, or under half the cycles, of the median of the 30 days either side, and those of them for which the gap register holds both feeds observed all day."""
-    d = days.set_index("day")[["receivers", "cycles"]]
-    d.index = pd.to_datetime(d.index)
-    d = d.reindex(pd.date_range(C.FIRST, C.LAST), fill_value=0)
-    usual = d.rolling(61, center=True, min_periods=15).median()
-    low = d.index[((d < usual / 2) | (d == 0)).any(axis=1)]
-    seen = gaps[gaps.state == "observed"]
+utc = lambda t: dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%d %H:%M")
+WD = ("wsprdaemon_spots", "wsprdaemon_noise")
 
-    def whole(x):
-        a = x.timestamp()
-        return all((np.minimum(f.end, a + H.DAY) - np.maximum(f.start, a)).clip(lower=0).sum() == H.DAY for f in (seen[seen.feed == n] for n in ("wsprdaemon_spots", "wsprdaemon_noise")))
-    return [str(x.date()) for x in low if whole(x.tz_localize("UTC"))], [str(x.date()) for x in low]
+
+def register_says(gaps, feeds, starts, length):
+    """What the gap register says of each period: 'observed' if it holds every feed observed for all of it, 'not in it' if it has nothing of a feed for some of it, else 'gap'."""
+    a, says = np.asarray(starts, float), None
+
+    def held(g):
+        g = g.sort_values("start")                                     # its intervals never overlap
+        if not len(g):
+            return np.zeros(len(a))
+        sizes = (g.end - g.start).to_numpy(float)
+        x, y = np.column_stack([g.start, g.end]).ravel().astype(float), np.column_stack([np.cumsum(sizes) - sizes, np.cumsum(sizes)]).ravel()
+        return np.interp(a + length, x, y) - np.interp(a, x, y)
+    whole = [gaps[(gaps.feed == f) & (gaps.substream == "")] for f in feeds]
+    seen = np.all([held(g[g.state == "observed"]) == length for g in whole], axis=0)
+    known = np.all([held(g) == length for g in whole], axis=0)
+    return np.where(seen, "observed", np.where(known, "gap", "not in it")).tolist()
+
+
+def thin(days, gaps, feeds=WD, first=C.FIRST, last=C.LAST):
+    """[(day, what the register says)] of the days with under half the usual receivers or cycles, or none. Usual: the higher of the medians of the 60 days before and the 60 after, so a loss of up to two months can't pass for usual."""
+    d = days.set_index("day")[["receivers", "cycles"]].astype(float)
+    d.index = pd.to_datetime(d.index)
+    d = d.reindex(pd.date_range(first, last), fill_value=0)
+    before = d.shift(1).rolling(60, min_periods=15).median()
+    after = d[::-1].shift(1).rolling(60, min_periods=15).median()[::-1]
+    usual = np.fmax(before, after)
+    low = d.index[((d < usual / 2) | (d == 0)).any(axis=1)]
+    return list(zip([str(x.date()) for x in low], register_says(gaps, feeds, [x.tz_localize("UTC").timestamp() for x in low], H.DAY)))
+
+
+def empty_hours(seen, gaps, feeds=WD, first=C.FIRST, last=C.LAST):
+    """[(from, to, what the register says)] of the runs of hours in which a record has nothing. `seen`: its hours, counted from 1970."""
+    day = lambda x: int(dt.datetime(x.year, x.month, x.day, tzinfo=dt.timezone.utc).timestamp()) // 3600
+    at = np.setdiff1d(np.arange(day(first), day(last) + 24), np.asarray(list(seen), "i8"))
+    runs = []
+    for h, say in zip(at.tolist(), register_says(gaps, feeds, at * 3600, 3600)):
+        if runs and runs[-1][1] == h and runs[-1][2] == say:
+            runs[-1][1] = h + 1
+        else:
+            runs.append([h, h + 1, say])
+    return [(utc(a * 3600), utc(b * 3600), say) for a, b, say in runs]
 
 
 def frozen(root, sha):
@@ -394,8 +427,10 @@ def report(out, reads, long_record, long_sha, extract, sha):
     res["Q2 WsprDaemon decodes WSPRnet lacks"] = {"share, by band and month": [[m, b, round(s, 5)] for (m, b), s in rates.items()], "minutes 0 to 9 apart": db.execute("SELECT day[:7] AS month, band, early, listening, sum(n)::BIGINT AS decodes, sum(missing)::BIGINT AS missing FROM u0 GROUP BY ALL ORDER BY ALL").df().to_dict("records"),
         "before 2020-06": "unknown: no second record", "rule W: over 5 %": sorted(over), "to KI7MT: over a tenth of a band's year": sorted((y, b, round(c / year[y, b], 4)) for (y, b), c in cut.items() if c > W_MOST * year[y, b])}
     gaps, daily = table(db, read["gaps"][0]), every("daily")
-    only, low = thin(every("days"), gaps)
-    res["Q3 gaps and rejects"] = {"gap register": gaps.assign(hours=(gaps.end - gaps.start) / 3600).groupby(["feed", "substream", "state", "reason"]).hours.agg(["sum", "size"]).reset_index().to_dict("records"), "thin days": low, "thin days the register calls observed": only,
+    net = db.execute("SELECT day::VARCHAR AS day, max(receivers) AS receivers, max(cycles) AS cycles FROM read_csv(?) GROUP BY ALL", [old["network"]]).df()
+    hours = db.execute("SELECT DISTINCT epoch(cycle)::BIGINT // 3600 FROM read_parquet(?)", [old["rows"]]).fetchall()
+    found = {"Tier A": {"thin days": thin(every("days"), gaps), "hours with nothing": empty_hours(every("clock")["at"], gaps)}, "long record": {"thin days": thin(net, gaps, ("wspr",), C.L.FIRST), "hours with nothing": empty_hours([h for h, in hours], gaps, ("wspr",), C.L.FIRST)}}
+    res["Q3 gaps and rejects"] = {"gap register": gaps.assign(hours=(gaps.end - gaps.start) / 3600).groupby(["feed", "substream", "state", "reason"]).hours.agg(["sum", "size"]).reset_index().to_dict("records"), "its intervals that aren't observed": [{"feed": g.feed, "substream": g.substream, "from": utc(g.start), "to": utc(g.end), "state": g.state, "reason": g.reason} for g in gaps[gaps.state != "observed"].itertuples()], **found,
         "rejects": db.execute("SELECT source, rule, band, month, sum(n)::BIGINT AS n FROM read_parquet(?) GROUP BY ALL ORDER BY ALL", [read["rejects"]]).df().to_dict("records")}
     wrong, part = [], lambda f, those: round(float(f.n[those.reindex(f.index)].sum() / f.n.sum()), 5) if f.n.sum() else "unknown"
     for (b, y), g in t.groupby(["band", "year"]):

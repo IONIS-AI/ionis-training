@@ -29,13 +29,13 @@ def check(name, got, want):
 DAY = "2025-07-15"
 S = lambda *v: pd.DataFrame(v, columns=["site", "band", "n", "lost", "hour", "early", "mode", "day"])
 s = lambda site, band, n, lost, hour=12, early=0, mode="WSPR-2", day=DAY: (site, band, n, lost, hour, early, mode, day)
-D = lambda *v: pd.DataFrame([(x[0], x[2] if len(x) > 2 else 1, x[1], 12, "WSPR-2", DAY) for x in v], columns=["device", "site", "n", "hour", "mode", "day"])
+D = lambda *v: pd.DataFrame([(x[0], x[2] if len(x) > 2 else 1, x[1], 12, "WSPR-2", DAY, x[3] if len(x) > 3 else 0) for x in v], columns=["device", "site", "n", "hour", "mode", "day", "early"])
 
 
 def rule(sites, devices=((1, 50),), present=((1, 1, 107),), day=DAY, **k):
     """{(device, band): reason}. `present`: (site, device, band)."""
     p = pd.DataFrame([(day, 12, *x) for x in present], columns=["day", "hour", "site", "device", "band"])
-    return {(int(r.device), int(r.band)): int(r.reason) for r in K.rule_l(C.duck(), S(*sites), D(*devices), p, **k).itertuples()}
+    return {(int(r.device), int(r.band)): int(r.reason) for r in K.rule_l(C.duck(), S(*sites), D(*devices).assign(day=day), p, **k).itertuples()}
 
 
 one = lambda *a, **k: rule(*a, **k)[1, 107]
@@ -55,6 +55,9 @@ check("a silent receiver whose neighbour has 20", pair(20), {(1, 107): 0, (2, 10
 check("and 19", pair(19), {(1, 107): 0, (2, 107): 0})
 check("the neighbour counts though it has no trials that hour", rule([s(1, 107, 50, 0)], [(2, 20)], [(1, 1, 107)]), {(1, 107): 3})
 check("receivers the registry hasn't never make the 20 together", rule([s(1, 107, 50, 0)], [(0, 20, 1)], [(1, 1, 107)]), {(1, 107): 0})
+OLD = "2024-02-15"
+check("a sibling's 20 decodes in minutes 0-9 of the depleted months prove nothing", rule([s(1, 107, 50, 0, day=OLD)], [(2, 20, 1, 1)], [(1, 1, 107)], day=OLD), {(1, 107): 0})
+check("nor do a receiver's own there make it working", rule([s(1, 107, 50, 0, day=OLD)], [(1, 5, 1, 1), (2, 20)], [(1, 1, 107)], day=OLD), {(1, 107): 3})
 far = ((1, 1, 107), (2, 2, 107))
 check("can't be checked, on a day others lost: unknown", rule([s(2, 107, 100, 6)], present=far)[1, 107], 4)
 check("on a day they didn't: DC4 decides", rule([s(2, 107, 100, 5)], present=far)[1, 107], 5)
@@ -121,7 +124,7 @@ for d in (1, 2, 3):
     for b in (107, 111):
         for c in range(0, len(days) * 720, 2):
             heard = rng.random() < 0.3 and not (d == 2 and c > 9000)
-            rows.append((T0 + c * 120, d, b, "main", 5, "EM12", 30, "WSPR-2", "decoded" if heard else "not_decoded", "FN42", int(rng.integers(1, 12)), "unknown", float(rng.normal(-140, 3)), 1 if d == 3 and c % 20 == 0 else 0, 50, 0.1 if c % 3 else 2.5, 2000, 20.0))
+            rows.append((T0 + c * 120, d, b, "main", 5, "EM12", 30, "WSPR-2", "decoded" if heard else "not_decoded", "FN42", int(rng.integers(1, 12)), "wd-3.1/wspr", float(rng.normal(-140, 3)), 1 if d == 3 and c % 20 == 0 else 0, 50, 0.1 if c % 3 else 2.5, 2000, 20.0))
 f = pd.DataFrame(rows, columns=["t", "rx_device", "band", "segment", "tx_code", "tx_grid", "tx_power_dbm", "mode", "state", "rx_grid", "evidence_receivers", "rx_generation", "rms_level", "ov", "decodes_24h", "dt_recent_median", "distance_km", "mid_elevation"])
 f["dt_recent_median"] = f.groupby(["rx_device", "t"]).dt_recent_median.transform("first")
 files, per_day = [], {}
@@ -238,6 +241,12 @@ q1 = defaultdict(int)
 for x in res["Q1 WSPRnet decodes WsprDaemon lacks"]["by band and month"]:
     q1[x["band"]] += x["decodes"]
 check("Q1 holds every band of an hour with trials", dict(q1), {105: 22 * 24 * 40, 107: 22 * 24 * 60 * 3})
+q8 = defaultdict(int)
+for x in res["Q8 decoder generation"]["trials by generation and outcome"]:
+    q8[x["generation"]] += x["n"]
+check("rule G: the hour with two generations is unknown, whatever the trial says", dict(q8), {"unknown": 47520 // 24, "wd-3.1/wspr": 47520 // 24 * 23})
+q3 = res["Q3 gaps and rejects"]
+check("both records' empty hours are dated", (len(q3["Tier A"]["hours with nothing"]) > 0, q3["long record"]["hours with nothing"][-1]), (True, ("2025-09-21 01:00", "2025-11-16 00:00", "not in it")))
 stay = res["rule L"]["lost decodes that stay, by band and year"]
 check("the lost hours are out of what stays", stay, [{"year": "2025", "band": 107, "decodes": 3 * 24 * 22 * 60 - 24 * 60, "lost": 0, "share": 0.0}])
 q9 = res["Q9 coverage"]["Tier A, trials"]
@@ -250,9 +259,15 @@ d.loc[d.day.between("2025-05-10", "2025-05-12"), "receivers"] = 1
 C.FIRST, C.LAST = dt.date(2025, 4, 1), dt.date(2025, 6, 30)
 e = int(dt.datetime(2025, 5, 11, tzinfo=dt.timezone.utc).timestamp())
 a, z = e - 86400 * 60, e + 86400 * 60
-g = pd.DataFrame([("wsprdaemon_spots", a, e, "observed"), ("wsprdaemon_spots", e, e + 3600, "gap"), ("wsprdaemon_spots", e + 3600, z, "observed"), ("wsprdaemon_noise", a, z, "observed")], columns=["feed", "start", "end", "state"])
-check("thin days, and those the register doesn't show", K.thin(d, g), (["2025-05-10", "2025-05-12"], ["2025-05-10", "2025-05-11", "2025-05-12"]))
-check("a feed the register says nothing of isn't called observed", K.thin(d, g[g.feed == "wsprdaemon_spots"])[0], [])
+g = pd.DataFrame([("wsprdaemon_spots", a, e, "observed"), ("wsprdaemon_spots", e, e + 3600, "gap"), ("wsprdaemon_spots", e + 3600, z, "observed"), ("wsprdaemon_noise", a, z, "observed")], columns=["feed", "start", "end", "state"]).assign(substream="")
+check("thin days, and what the register says of them", K.thin(d, g, first=dt.date(2025, 4, 1), last=dt.date(2025, 6, 30)), [("2025-05-10", "observed"), ("2025-05-11", "gap"), ("2025-05-12", "observed")])
+check("a feed the register says nothing of isn't called observed", {x for _, x in K.thin(d, g[g.feed == "wsprdaemon_spots"], first=dt.date(2025, 4, 1), last=dt.date(2025, 6, 30))}, {"not in it"})
+long = pd.DataFrame([(str(x.date()), 1 if 60 <= i < 91 else 80, 720) for i, x in enumerate(pd.date_range("2024-01-01", "2024-07-31"))], columns=["day", "receivers", "cycles"])
+check("a month with one receiver of eighty is thin on every day of it", len(K.thin(long, g, first=dt.date(2024, 1, 1), last=dt.date(2024, 7, 31))), 31)
+h0 = int(e) // 3600
+day0 = dt.datetime.fromtimestamp(int(e), dt.timezone.utc).date()
+mid = h0 - dt.datetime.fromtimestamp(int(e), dt.timezone.utc).hour
+check("hours with nothing have their dates and the register's word", [(b, x) for _, b, x in K.empty_hours([h for h in range(mid, mid + 24) if h not in (h0, h0 + 1)], g, first=day0, last=day0)], [(K.utc(e + 3600), "gap"), (K.utc(e + 7200), "observed")])
 
 shutil.rmtree(tmp)
 print(f"\n{bad} failures" if bad else "\nall pass")

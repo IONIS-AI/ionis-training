@@ -19,6 +19,7 @@ A band edge, and other software at the site under the same callsign, can't be to
 import argparse
 import datetime as dt
 import hashlib
+import inspect
 import json
 import os
 import resource
@@ -156,7 +157,6 @@ REJECTS = (("silver_rejects", "timestamp", "rx_call"), ("wsprdaemon_silver_rejec
 REJECT_CALLS = "SELECT DISTINCT c FROM (" + " UNION ALL ".join(f"SELECT toString({c}) AS c FROM {T}.{t} WHERE {IN_MONTH(w)}" for t, w, r in REJECTS for c in ("tx_call", r)) + ")"
 REJECTED = " UNION ALL ".join(f"SELECT '{t}' AS source, toString(rule) AS rule, toString(defect) AS defect, band, count() AS n FROM {T}.{t} WHERE {IN_MONTH(w)} AND {L.OPEN('tx_call', r)} GROUP BY ALL" for t, w, r in REJECTS)
 QUERIES = {"calls": CALLS, "sites": SITES, "planted": PLANTED, "devices": DEVICES, "generations": GENERATIONS, "uploads": UPLOADS, "same": SAME, "receivers": RECEIVERS, "left_out": LEFT_OUT, "gaps": GAPS, "reject_calls": REJECT_CALLS, "rejected": REJECTED}
-MADE_BY = hashlib.sha256(json.dumps(QUERIES, sort_keys=True).encode()).hexdigest()
 
 
 # ---- names ----
@@ -388,8 +388,8 @@ def conditions(seconds, by_day):
 
 def planted_site(sites, devices, present):
     """The site with one receiver that day and the most linked WSPR-2 decodes outside minutes 0-9, of those with trials, or None."""
-    d = devices[devices["mode"] == "WSPR-2"].groupby("site").device.agg(["nunique", "min"])
-    alone = set(d.index[(d["nunique"] == 1) & (d["min"] > 0)]) & set(present.groupby("site").device.nunique().loc[lambda n: n == 1].index)
+    d = pd.concat([devices[devices["mode"] == "WSPR-2"][["site", "device"]], present[["site", "device"]]]).groupby("site").device.agg(["nunique", "min"])      # those with decodes and those with trials, together
+    alone = set(d.index[(d["nunique"] == 1) & (d["min"] > 0)]) & set(present.site)
     n = sites[sites.site.isin(alone) & (sites["mode"] == "WSPR-2") & (sites.early == 0)].groupby("site").linked.sum()
     return int(n.sort_index().idxmax()) if len(n) and n.max() > 0 else None
 
@@ -442,7 +442,7 @@ def trial(client, reg, out, extract, sha):
     passed, report = conditions(seconds, by_day)
     report["planted_check_holds"], report["planted_check"] = planted(client, reg, out, extract, sha, where)
     passed = passed and report["planted_check_holds"]
-    note(out / "trial.json", {"passed": passed, **report, "by_site": {str(d): v for d, v in by_day.items()}},
+    note(out / "trial.json", {"passed": passed, "judged_by": judged_by(), **report, "by_site": {str(d): v for d, v in by_day.items()}},
          [out / "sites-of-receivers.parquet", *(out / "read1" / f"{d}{x}" for d in TRIAL for x in (".json", *(f".{k}.parquet" for k in PARTS)))])      # a trial day changed or gone since means a new trial
     print(json.dumps(report, indent=1), "\nthe trial passes: the rest waits for the checker" if passed else "\nSTOPPED by the trial: nothing else is read", flush=True)
     return passed
@@ -537,6 +537,8 @@ def rest(client, reg, out, extract, sha):
     t = done(out / "trial.json")
     if not t or not t["passed"]:
         raise R.Refused("no trial here that passed")
+    if t.get("judged_by") != judged_by():
+        raise R.Refused("the trial was judged by other code. Run it again")
     build = set(made_from(extract, sha)["inputs"]["gap_build_per_year"].values())
     if len(build) != 1:
         raise R.Refused(f"the extract was built from {len(build)} gap registers")
@@ -582,6 +584,20 @@ def main(argv=None):
         raise SystemExit(R.told(e)) from None
     finally:
         R.forget(a.sealed)
+
+
+def code_of(*parts):
+    return hashlib.sha256("\n".join(inspect.getsource(p) for p in parts).encode()).hexdigest()
+
+
+def judged_by():
+    """The code that decides whether a trial passes: an approval holds only for the code that gave it."""
+    from . import completeness
+    return code_of(conditions, shares, usable, planted_site, planted_holds, planted, tier_a_day, completeness.rule_l) + f" {SLOWEST} {BASELINE} {ENOUGH} {completeness.SHARE} {completeness.FEW} {completeness.ON_BAND} {completeness.SIBLING}"
+
+
+# what the saved reads depend on: the queries, and the code that turns their rows into files
+MADE_BY = hashlib.sha256((json.dumps(QUERIES, sort_keys=True) + code_of(base, Registry, lists, table, put, calls_of, read1, site_numbers, stream, who_they_are, read2, read3, read4) + repr((sorted(NOBODY), ROW.descr))).encode()).hexdigest()
 
 
 if __name__ == "__main__":
