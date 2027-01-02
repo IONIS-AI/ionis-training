@@ -94,6 +94,27 @@ check("a link whose own spot is on a sealed path isn't one", other(wd("K1A", rx_
 check("the first ten minutes are kept apart", [x["early"] for x in run(C.SITES, ws("T1", at="2025-07-09 12:08:00"), ws("T1", at="2025-07-09 12:10:00"))], [0, 1])
 check("the day after isn't read", site(ws("T1", at="2025-07-10 00:00:00")), [])
 
+# ---- the planted check ----
+names = [f"K{i}A" for i in range(30)]
+lots = "".join(ws(t, spot_id=i, at=f"2024-02-15 12:{10 + 2 * (i // 2)}:00") + wd(t, at=f"2024-02-15 12:{10 + 2 * (i // 2)}:00") + put("wsprdaemon_link", time=f"2024-02-15 12:{10 + 2 * (i // 2)}:00", rx_sign="S1", tx_sign=t, spot_id=i) for i, t in enumerate(names))
+lots += "".join(ws(t, rx="S2", spot_id=100 + i, rx_grid="IO91", at="2024-02-15 12:20:00") + wd(t, rx="S2", rx_grid="IO91", at="2024-02-15 12:20:00") for i, t in enumerate(names[:9]))
+lots += ws("K9Z", spot_id=300, at="2024-02-15 12:04:00") + wd("K9Z/P", rx_id="A", at="2024-02-15 12:04:00")
+frame = lambda q, **k: pd.DataFrame(run(q, lots, day="2024-02-15", **k)).assign(day="2024-02-15")
+was, now = frame(C.SITES), frame(C.PLANTED, planted=71)
+check("three of thirty are taken out of one site's hour, none of another's or of minutes 0-9", [sorted((x.site, x.early, x.linked, x.other_form, x.lost) for x in f.itertuples()) for f in (was, now)],
+      [[(71, 0, 30, 0, 0), (71, 1, 0, 1, 0), (80, 0, 0, 9, 0)], [(71, 0, 27, 0, 3), (71, 1, 0, 1, 0), (80, 0, 0, 9, 0)]])
+dev = pd.DataFrame(run(C.DEVICES, lots, day="2024-02-15")).assign(day="2024-02-15")
+there = pd.DataFrame([("2024-02-15", 12, 71, 71, 107), ("2024-02-15", 12, 80, 80, 107)], columns=["day", "hour", "site", "device", "band"])
+check("the site chosen: one receiver, the most linked", C.planted_site(was, dev, there), 71)
+check("not one with two receivers", C.planted_site(was, pd.concat([dev, dev[dev.site == 71].assign(device=72)]), there), None)
+holds = lambda b, a: C.planted_holds(C.duck(), b, a, dev, there, 71)
+check("rule L catches it, and nothing else moved", holds(was, now), (True, {"site": 71, "hours_judged": 1, "caught": 1, "caught_without_it": 0, "decodes_taken_out": 3, "other_sites_unchanged": True}))
+check("it fails if the hour isn't caught", holds(was, was)[0], False)
+moved = now.copy()
+moved.loc[moved.site == 80, "lost"] = 1
+check("or if another site's counts moved", holds(was, moved)[0], False)
+check("or if no hour has 20", holds(was.assign(linked=was.linked.clip(upper=19)), now)[0], False)
+
 # ---- read 1: by receiver, and generations ----
 d = run(C.DEVICES, wd("T1"), wd("T2"), wd("T1", rx_id="B"), wd("T1", rx_id="C"))
 check("decodes by receiver; one the registry hasn't is 0", sorted((x["device"], x["site"], x["n"]) for x in d), [(0, 71, 1), (71, 71, 2), (72, 71, 1)])

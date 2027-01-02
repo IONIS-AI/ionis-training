@@ -273,12 +273,15 @@ def fall(early, late):
 
 # ---- section 5: a second way for a receiver to pass on 10 m ----
 def second_way(ten, far):
-    """`ten`: ten_days' rows with `device`. `far`: {device: days with a 10 m decode from over 200 km}. The receiver with the most cycles lost to the 14-day limit takes no part. Shares are the mean of the receivers' own, so no one decides."""
+    """`ten`: ten_days' rows with `device`. `far`: {device: days with a 10 m decode from over 200 km}. The receiver with the most cycles lost to the 14-day limit takes no part, nor does one that never passes a day: with no usual noise it could
+    only ever be called "not working", and would count as right. Shares are the mean of the receivers' own, so no one decides."""
     t = pd.DataFrame(ten)
     lost = t.groupby("device").gap.sum()
     left_out = int(lost.idxmax()) if lost.max() > 0 else None
-    passes = t[t.passing >= H.READINGS]
-    t["says"] = t.other_band & ((t.noise - t.device.map(passes.groupby("device").noise.median())).abs() <= DB)
+    usual = t[t.passing >= H.READINGS].groupby("device").noise.median().dropna()
+    never = int(t.device.nunique() - t.device.isin(usual.index).groupby(t.device).any().sum())
+    t = t[t.device.isin(usual.index)].copy()
+    t["says"] = t.other_band & ((t.noise - t.device.map(usual)).abs() <= DB)
     was = t[(t.passing >= H.READINGS) & t.heard & (t.device != left_out)]
     whole, week = t[t.cycles >= H.READINGS], lambda x: x // 7
     seven = whole.assign(week=week(whole.day)).groupby(["device", "week"]).agg(days=("day", "nunique"), heard=("heard", "any"), square=("square", "first"))
@@ -298,11 +301,11 @@ def second_way(ten, far):
                 n += near[k]
         if n >= 2:
             silent.append((d, w))
-    wasnt = t[[(d, week(x)) in set(silent) for d, x in zip(t.device, t.day)]]
+    wasnt = t[np.array([(d, week(x)) in set(silent) for d, x in zip(t.device, t.day)], bool)]
     rate = lambda f: (float(f.groupby("device").says.mean().mean()) if len(f) else None, int(f.device.nunique()), len(f))
     (right, a, n), (wrong, b, k) = rate(was), rate(wasnt)
     good = a >= RECEIVERS and b >= RECEIVERS and right >= RIGHT and wrong <= WRONG
-    return {"left_out": left_out, "says_working_when_it_was": right, "receivers": a, "days": n, "says_working_when_it_wasnt": wrong, "receivers_silent": b, "days_silent": k, "decision": "the second way can be used" if good else "the 14-day limit stays"}
+    return {"left_out": left_out, "receivers_with_no_usual_noise": never, "says_working_when_it_was": right, "receivers": a, "days": n, "says_working_when_it_wasnt": wrong, "receivers_silent": b, "days_silent": k, "decision": "the second way can be used" if good else "the 14-day limit stays"}
 
 
 # ---- the report ----

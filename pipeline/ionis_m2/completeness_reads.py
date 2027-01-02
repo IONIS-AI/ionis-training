@@ -1,6 +1,6 @@
 """Step 11's reads on the server (ionis-devel planning/V28-M2-COMPLETENESS-PLAN.md, section 6): what each record has of a decode that the other lacks.
 
-    python -m ionis_m2.completeness_reads trial OUT ...   read 1 for three days, then the two conditions; it always stops there
+    python -m ionis_m2.completeness_reads trial OUT ...   read 1 for three days and the planted check, then the three conditions; it always stops there
     python -m ionis_m2.completeness_reads rest  OUT ...   every read, only after a trial that passed; finished days are kept and not read again
 
 Nothing is written on the server. Every statement goes through guard.Guard: its limits, the stop file, the hard end and the floors. What comes back is counts by registry code; names stay in this process.
@@ -84,6 +84,16 @@ w AS (
 SELECT n.site AS site, band, segment, how AS mode, hour, toUInt8(early) AS early, count() AS n, countIf(linked AND recorded) AS linked, countIf(NOT linked AND recorded) AS other_form, countIf(NOT recorded) AS lost
 FROM w INNER JOIN {NUMBER} AS n ON n.sign = w.sign GROUP BY ALL ORDER BY ALL"""
 
+# the planted check: the same query, with every tenth linked WSPR-2 decode of one site's hour, by time, band and name, taken out of WsprDaemon's record in all its forms
+LINKED = f"spot_id IN (SELECT assumeNotNull(spot_id) FROM {T}.wsprdaemon_link WHERE {L.DAY('time')} AND link = 'selected' AND {KEY} IN (SELECT {KEY} {KEPT}))"
+assert SITES.count(LINKED) == 1 and SITES.count("x IN (SELECT k FROM every)") == 1 and SITES.count("\nw AS (") == 1
+PLANTED = SITES.replace("x IN (SELECT k FROM every)", "x IN (SELECT k FROM every WHERE k NOT IN (SELECT k FROM gone))").replace("\nw AS (", f"""
+gone AS (SELECT arrayJoin({L.RECORD('cycle', 'band', 'rx_call', 'tx_call')}) AS k FROM (
+  SELECT cycle, band, rx_call, tx_call, row_number() OVER (PARTITION BY toHour(timestamp, 'UTC') ORDER BY timestamp, band, tx_call, spot_id) AS place FROM {T}.silver
+  WHERE {L.DAY('timestamp')} AND {VIEW} AND mode = 'WSPR-2' AND toMinute(timestamp, 'UTC') >= 10 AND toString(rx_call) IN (SELECT sign FROM {NUMBER} WHERE site = {{planted:UInt32}}) AND {L.OPEN('tx_call', 'rx_call')} AND {PATH('tx_grid', 'rx_grid')} AND {LINKED})
+  WHERE place % 10 = 0),
+w AS (""")
+
 DEVICES = f"""
 SELECT d.device AS device, n.site AS site, w.band AS band, toString(w.segment) AS segment, toString(w.mode) AS mode, toHour(w.time, 'UTC') AS hour, toUInt8(toMinute(w.time, 'UTC') < 10) AS early, count() AS n
 FROM (SELECT * FROM {T}.wsprdaemon_silver WHERE {L.DAY('time')} AND {L.OPEN('tx_call', 'rx_sign')} AND {PATH('tx_grid', 'rx_grid')}) AS w
@@ -145,7 +155,7 @@ IN_MONTH = lambda t: f"{t} >= toDateTime({{a:Date}}, 'UTC') AND {t} < toDateTime
 REJECTS = (("silver_rejects", "timestamp", "rx_call"), ("wsprdaemon_silver_rejects", "time", "rx_sign"))
 REJECT_CALLS = "SELECT DISTINCT c FROM (" + " UNION ALL ".join(f"SELECT toString({c}) AS c FROM {T}.{t} WHERE {IN_MONTH(w)}" for t, w, r in REJECTS for c in ("tx_call", r)) + ")"
 REJECTED = " UNION ALL ".join(f"SELECT '{t}' AS source, toString(rule) AS rule, toString(defect) AS defect, band, count() AS n FROM {T}.{t} WHERE {IN_MONTH(w)} AND {L.OPEN('tx_call', r)} GROUP BY ALL" for t, w, r in REJECTS)
-QUERIES = {"calls": CALLS, "sites": SITES, "devices": DEVICES, "generations": GENERATIONS, "uploads": UPLOADS, "same": SAME, "receivers": RECEIVERS, "left_out": LEFT_OUT, "gaps": GAPS, "reject_calls": REJECT_CALLS, "rejected": REJECTED}
+QUERIES = {"calls": CALLS, "sites": SITES, "planted": PLANTED, "devices": DEVICES, "generations": GENERATIONS, "uploads": UPLOADS, "same": SAME, "receivers": RECEIVERS, "left_out": LEFT_OUT, "gaps": GAPS, "reject_calls": REJECT_CALLS, "rejected": REJECTED}
 MADE_BY = hashlib.sha256(json.dumps(QUERIES, sort_keys=True).encode()).hexdigest()
 
 
@@ -373,6 +383,45 @@ def conditions(seconds, by_day):
     return report["time_passes"] and report["baseline_passes"], report
 
 
+def planted_site(sites, devices, present):
+    """The site with one receiver that day and the most linked WSPR-2 decodes outside minutes 0-9, of those with trials, or None."""
+    d = devices[devices["mode"] == "WSPR-2"].groupby("site").device.agg(["nunique", "min"])
+    alone = set(d.index[(d["nunique"] == 1) & (d["min"] > 0)]) & set(present.groupby("site").device.nunique().loc[lambda n: n == 1].index)
+    n = sites[sites.site.isin(alone) & (sites["mode"] == "WSPR-2") & (sites.early == 0)].groupby("site").linked.sum()
+    return int(n.sort_index().idxmax()) if len(n) and n.max() > 0 else None
+
+
+def planted_holds(db, was, now, devices, present, site):
+    """Whether rule L catches every hour of the site with trials and 20 linked decodes or more outside minutes 0-9, and no other site's counts moved. `was`, `now`: the `sites` read without and with the planted loss."""
+    from . import completeness
+    key = ["site", "band", "segment", "mode", "hour", "early"]
+    rest = lambda f: f[f.site != site].sort_values(key).reset_index(drop=True)[[*key, "n", "linked", "other_form", "lost"]]
+    same = rest(was).astype(str).equals(rest(now).astype(str))
+    f = was[(was.site == site) & (was["mode"] == "WSPR-2") & (was.early == 0)].groupby("hour").linked.sum()
+    hours = sorted(set(f.index[f >= 20].astype(int)) & set(present[present.site == site].hour.astype(int)))
+
+    def caught(sites):
+        r = completeness.rule_l(db, sites, devices, present)
+        return {int(h) for h in r.hour[(r.site == site) & (r.reason == 1)]}
+    before, after = caught(was), caught(now)
+    lost = lambda s: int(s[(s.site == site) & (s["mode"] == "WSPR-2")].lost.sum())
+    return bool(same and hours and set(hours) <= after), {"site": site, "hours_judged": len(hours), "caught": len(set(hours) & after), "caught_without_it": len(set(hours) & before), "decodes_taken_out": lost(now) - lost(was), "other_sites_unchanged": same}
+
+
+def planted(client, reg, out, extract, sha, where, db_name="wspr"):
+    """The planted check on the baseline day. Returns (held, the report)."""
+    day, db, read = TRIAL[0], duck(), lambda k: db.execute("SELECT * FROM read_parquet(?)", [str(out / "read1" / f"{TRIAL[0]}.{k}.parquet")]).df()
+    db.register("site_of", pd.DataFrame(sorted(where.items()), columns=["device", "site"]))
+    present = db.execute(f"SELECT DISTINCT '{day}' AS day, hour(cycle)::INTEGER AS hour, site, device, band FROM read_parquet(?) t JOIN site_of ON device = rx_device WHERE mode = 'WSPR-2' AND band BETWEEN 102 AND 111", [str(tier_a_day(extract, sha, day))]).df()
+    was, devices = read("sites"), read("devices")
+    site = planted_site(was, devices, present)
+    if site is None:
+        return False, {"site": None}
+    before(client, "the planted check", out)
+    now = table(client.query(PLANTED, parameters={"d": day, "db": db_name, "planted": site}, external_data=lists(reg, calls_of(client, day, db_name)))).assign(day=str(day))
+    return planted_holds(db, was, now, devices, present, site)
+
+
 def site_numbers(reg):
     low = {}
     for s, _, _, d in reg.device:
@@ -387,6 +436,8 @@ def trial(client, reg, out, extract, sha):
     seconds, where, db = [done(out / "read1" / f"{d}.json")["seconds"] for d in TRIAL], site_numbers(reg), duck()
     by_day = {d: shares(db, out / "read1" / f"{d}.sites.parquet", tier_a_day(extract, sha, d), where) for d in TRIAL}
     passed, report = conditions(seconds, by_day)
+    report["planted_check_holds"], report["planted_check"] = planted(client, reg, out, extract, sha, where)
+    passed = passed and report["planted_check_holds"]
     note(out / "trial.json", {"passed": passed, **report, "by_site": {str(d): v for d, v in by_day.items()}},
          [out / "sites-of-receivers.parquet", *(out / "read1" / f"{d}{x}" for d in TRIAL for x in (".json", *(f".{k}.parquet" for k in PARTS)))])      # a trial day changed or gone since means a new trial
     print(json.dumps(report, indent=1), "\nthe trial passes: the rest waits for the checker" if passed else "\nSTOPPED by the trial: nothing else is read", flush=True)

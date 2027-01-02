@@ -100,6 +100,10 @@ live = [x for d in range(1, 10) for x in ten(d)]
 r = K.second_way([*live, *dead(-150)], hears)
 check("silent receivers whose noise fell are told from working ones", (r["says_working_when_it_was"], r["says_working_when_it_wasnt"], r["receivers_silent"], r["decision"]), (1.0, 0.0, 8, "the second way can be used"))
 check("with the same noise they aren't, and the limit stays", K.second_way([*live, *dead(-140)], hears)["decision"], "the 14-day limit stays")
+never = [{**x, "passing": 0} for d in range(100, 400) for x in ten(d, silent=True)]
+r = K.second_way([*live, *dead(-140, 9), *never], hears)
+check("receivers that never pass can't make a wrong rule look right", (r["says_working_when_it_wasnt"], r["receivers_silent"], r["receivers_with_no_usual_noise"], r["decision"]), (1.0, 9, 300, "the 14-day limit stays"))
+check("nor make up the 8", K.second_way([*live, *dead(-150, 7), *never], hears)["decision"], "the 14-day limit stays")
 check("7 silent receivers are too few", K.second_way([*live, *dead(-150, 7)], hears)["decision"], "the 14-day limit stays")
 check("none near enough to say", K.second_way([*live, *dead(-150, square="JN58")], hears)["receivers_silent"], 0)
 check("nor as one of two witnesses", K.second_way([*ten(1), *ten(25, gap=100), *dead(-150)], {1: hears[1], 25: hears[1]})["receivers_silent"], 0)
