@@ -110,6 +110,8 @@ check("not one with two receivers", C.planted_site(was, pd.concat([dev, dev[dev.
 holds = lambda b, a: C.planted_holds(C.duck(), b, a, dev, there, 71)
 check("rule L catches it, and nothing else moved", holds(was, now), (True, {"site": 71, "hours_judged": 1, "caught": 1, "caught_without_it": 0, "decodes_taken_out": 3, "other_sites_unchanged": True}))
 check("it fails if the hour isn't caught", holds(was, was)[0], False)
+already = was.assign(lost=[3 if x.site == 71 and not x.early else 0 for x in was.itertuples()], linked=[27 if x.site == 71 and not x.early else x.linked for x in was.itertuples()])
+check("or if it was caught without the planted loss", holds(already, already)[0], False)
 moved = now.copy()
 moved.loc[moved.site == 80, "lost"] = 1
 check("or if another site's counts moved", holds(was, moved)[0], False)
@@ -120,6 +122,8 @@ d = run(C.DEVICES, wd("T1"), wd("T2"), wd("T1", rx_id="B"), wd("T1", rx_id="C"))
 check("decodes by receiver; one the registry hasn't is 0", sorted((x["device"], x["site"], x["n"]) for x in d), [(0, 71, 1), (71, 71, 2), (72, 71, 1)])
 g = run(C.GENERATIONS, wd("T1"), wd("T2", decoder_generation="wd-3.2/wspr"), wd("T3", decoder_generation="unknown"), wd("T1", rx_id="B"), wd("T1", rx_id="B", mode="FST4W-120", decoder_generation="wd-3.1/fst4w"))
 check("two generations in an hour are seen, and a side is apart", sorted((x["device"], x["side"], x["known"], x["without"]) for x in g), [(71, "wspr", 2, 1), (72, "fst4w", 1, 0), (72, "wspr", 1, 0)])
+g = run(C.GENERATIONS, wd("T1"), wd("T2", decoder_generation="wd-3.1/mixed"))
+check("a mixed one is no second generation of the side", sorted((x["side"], x["known"]) for x in g), [("mixed", 1), ("wspr", 1)])
 
 
 # ---- read 1: the other direction ----
@@ -231,6 +235,10 @@ check("a trial whose days are as they were", C.done(tmp / "in/trial.json")["pass
 refused("one with a day gone", lambda: C.rest(None, None, tmp / "in", None, None), "is gone or has changed")
 C.same_inputs(tmp / "in", "x", "s")
 refused("another sealed list in the same folder", lambda: C.same_inputs(tmp / "in", "x", "t"), "another sealed list")
+(tmp / "in/trial.json").unlink()
+refused("a folder without its trial", lambda: C.finished(tmp / "in"), "no trial here that passed")
+(tmp / "in/sites-of-receivers.parquet").write_text("x")
+C.note(tmp / "in/trial.json", {"passed": True}, [tmp / "in/sites-of-receivers.parquet"])
 refused("a folder with reads missing", lambda: C.finished(tmp / "in"), f"are missing, the first read1/{C.READ1[0]}")
 
 

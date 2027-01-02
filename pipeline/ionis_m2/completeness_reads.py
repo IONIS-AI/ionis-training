@@ -101,7 +101,7 @@ LEFT JOIN devices AS d ON d.sign = toString(w.rx_sign) AND d.rx = toString(w.rx_
 GROUP BY ALL ORDER BY ALL"""
 
 GENERATIONS = f"""
-SELECT d.device AS device, toHour(w.time, 'UTC') AS hour, if(startsWith(toString(w.mode), 'WSPR'), 'wspr', 'fst4w') AS side, uniqExactIf(g, g NOT IN ('', 'unknown')) AS known, countIf(g IN ('', 'unknown')) AS without, count() AS n
+SELECT d.device AS device, toHour(w.time, 'UTC') AS hour, if(g NOT IN ('', 'unknown'), splitByChar('/', g)[2], if(startsWith(toString(w.mode), 'WSPR'), 'wspr', 'fst4w')) AS side, uniqExactIf(g, g NOT IN ('', 'unknown')) AS known, countIf(g IN ('', 'unknown')) AS without, count() AS n
 FROM (SELECT *, ifNull(toString(decoder_generation), '') AS g FROM {T}.wsprdaemon_silver WHERE {L.DAY('time')} AND {L.OPEN('tx_call', 'rx_sign')} AND {PATH('tx_grid', 'rx_grid')}) AS w
 INNER JOIN devices AS d ON d.sign = toString(w.rx_sign) AND d.rx = toString(w.rx_id) AND d.square = toString(w.rx_grid) GROUP BY ALL ORDER BY ALL"""
 
@@ -297,6 +297,9 @@ def reject_months():
 def finished(out):
     """{kind of read: its files}, each one a note vouches for. Refuses a folder in which any read is missing, unfinished or changed; a file no note names is never read."""
     want = [*(f"read1/{d}" for d in READ1), *(f"read2/{d}" for d in READ2), *(f"read3/{d}" for d in READ3), "read4/gaps", *(f"read4/rejects-{a:%Y-%m}" for a in reject_months())]
+    t = done(Path(out) / "trial.json")                                 # its note holds the hash of the receivers' sites too
+    if not t or not t["passed"] or "sites-of-receivers.parquet" not in t["files"]:
+        raise R.Refused("no trial here that passed")
     lack, got = [], {}
     for w in want:
         n, where = done(Path(out) / f"{w}.json"), (Path(out) / w).parent
@@ -392,7 +395,8 @@ def planted_site(sites, devices, present):
 
 
 def planted_holds(db, was, now, devices, present, site):
-    """Whether rule L catches every hour of the site with trials and 20 linked decodes or more outside minutes 0-9, and no other site's counts moved. `was`, `now`: the `sites` read without and with the planted loss."""
+    """Whether rule L catches every hour of the site with trials and 20 linked decodes or more outside minutes 0-9, and no other site's counts moved. At least one of those hours must be one it didn't catch before,
+    or the check shows nothing. `was`, `now`: the `sites` read without and with the planted loss."""
     from . import completeness
     key = ["site", "band", "segment", "mode", "hour", "early"]
     rest = lambda f: f[f.site != site].sort_values(key).reset_index(drop=True)[[*key, "n", "linked", "other_form", "lost"]]
@@ -405,7 +409,7 @@ def planted_holds(db, was, now, devices, present, site):
         return {int(h) for h in r.hour[(r.site == site) & (r.reason == 1)]}
     before, after = caught(was), caught(now)
     lost = lambda s: int(s[(s.site == site) & (s["mode"] == "WSPR-2")].lost.sum())
-    return bool(same and hours and set(hours) <= after), {"site": site, "hours_judged": len(hours), "caught": len(set(hours) & after), "caught_without_it": len(set(hours) & before), "decodes_taken_out": lost(now) - lost(was), "other_sites_unchanged": same}
+    return bool(same and set(hours) <= after and set(hours) - before and lost(now) > lost(was)), {"site": site, "hours_judged": len(hours), "caught": len(set(hours) & after), "caught_without_it": len(set(hours) & before), "decodes_taken_out": lost(now) - lost(was), "other_sites_unchanged": same}
 
 
 def planted(client, reg, out, extract, sha, where, db_name="wspr"):

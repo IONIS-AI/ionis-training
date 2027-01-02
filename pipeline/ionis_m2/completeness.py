@@ -156,7 +156,7 @@ def ten_days(r, state):
         k, rms = slice(i, i + n), r["rms"][on[i:i + n]].astype(float)
         rms = rms[np.isfinite(rms)]
         for c, v in (("day", int(x)), ("cycles", int(n)), ("passing", int(ok[k].all(1).sum())), ("gap", int(gap[k].sum())), ("heard", bool(heard[on[k]].any())), ("other_band", int(x) in other),
-                     ("noise", float(np.median(rms)) if len(rms) else None), ("square", str(r["square"][on[i]]))):
+                     ("noise", float(np.median(rms)) if len(rms) else None), ("readings", len(rms)), ("square", str(r["square"][on[i]]))):
             out[c].append(v)
     return out
 
@@ -216,7 +216,8 @@ def count(out, reads, extract, sha):
             l = rule_l(db, table(db, reads / f"read1/{day}.sites.parquet"), table(db, reads / f"read1/{day}.devices.parquet"), present)
             db.register("l", l)
             sites.append(db.execute(f"""SELECT u.*, x.stays FROM (SELECT day, hour, site, band, sum(n)::BIGINT AS decodes, sum(linked)::BIGINT AS linked, sum(other_form)::BIGINT AS other_form, sum(lost)::BIGINT AS lost FROM s0 WHERE mode = 'WSPR-2' AND {C.usable()} GROUP BY ALL) u
-                JOIN (SELECT day, hour, site, band, bool_or(reason NOT IN {UNKNOWN_BY}) AS stays FROM l GROUP BY ALL) x USING (day, hour, site, band)""").df())
+                SEMI JOIN present p ON p.day = u.day AND p.hour = u.hour AND p.site = u.site
+                LEFT JOIN (SELECT day, hour, site, band, bool_or(reason NOT IN {UNKNOWN_BY}) AS stays FROM l GROUP BY ALL) x ON x.day = u.day AND x.hour = u.hour AND x.site = u.site AND x.band = u.band""").df())      # every band of an hour with trials; `stays` is empty where the band has none
             far.append(db.execute(f"SELECT DISTINCT device, time // {H.DAY} AS at FROM t WHERE band = {TEN} AND segment = 'main' AND state = 'decoded' AND mode = 'WSPR-2' AND km > {FAR_KM}").df())
             hours.append(l.groupby(["day", "band", "reason"]).size().reset_index(name="receiver_hours"))
             trials.append(db.execute(f"""SELECT t.band, t.hour, t.km_from, CASE WHEN t.sun >= 6 THEN 'day' WHEN t.sun <= -6 THEN 'night' WHEN t.sun IS NULL THEN 'none' ELSE 'twilight' END AS light,
@@ -274,7 +275,7 @@ def fall(early, late):
 # ---- section 5: a second way for a receiver to pass on 10 m ----
 def second_way(ten, far):
     """`ten`: ten_days' rows with `device`. `far`: {device: days with a 10 m decode from over 200 km}. The receiver with the most cycles lost to the 14-day limit takes no part, nor does one that never passes a day: with no usual noise it could
-    only ever be called "not working", and would count as right. Shares are the mean of the receivers' own, so no one decides."""
+    only ever be called "not working", and would count as right. A day needs 360 noise readings to be judged, for the same reason. Shares are the mean of the receivers' own, so no one decides."""
     t = pd.DataFrame(ten)
     lost = t.groupby("device").gap.sum()
     left_out = int(lost.idxmax()) if lost.max() > 0 else None
@@ -282,6 +283,7 @@ def second_way(ten, far):
     never = int(t.device.nunique() - t.device.isin(usual.index).groupby(t.device).any().sum())
     t = t[t.device.isin(usual.index)].copy()
     t["says"] = t.other_band & ((t.noise - t.device.map(usual)).abs() <= DB)
+    t = t[t.readings >= H.READINGS]
     was = t[(t.passing >= H.READINGS) & t.heard & (t.device != left_out)]
     whole, week = t[t.cycles >= H.READINGS], lambda x: x // 7
     seven = whole.assign(week=week(whole.day)).groupby(["device", "week"]).agg(days=("day", "nunique"), heard=("heard", "any"), square=("square", "first"))
@@ -310,15 +312,18 @@ def second_way(ten, far):
 
 # ---- the report ----
 def thin(days, gaps):
-    """Days when the extract has under half the receivers, or under half the cycles, of the median of the 30 days either side, and that the gap register calls observed throughout."""
+    """Days when the extract has under half the receivers, or under half the cycles, of the median of the 30 days either side, and those of them for which the gap register holds both feeds observed all day."""
     d = days.set_index("day")[["receivers", "cycles"]]
     d.index = pd.to_datetime(d.index)
     d = d.reindex(pd.date_range(C.FIRST, C.LAST), fill_value=0)
     usual = d.rolling(61, center=True, min_periods=15).median()
     low = d.index[((d < usual / 2) | (d == 0)).any(axis=1)]
-    bad = gaps[gaps.feed.isin(["wsprdaemon_spots", "wsprdaemon_noise"]) & (gaps.state != "observed")]
-    known = lambda x: bool(((bad.start < x.timestamp() + H.DAY) & (bad.end > x.timestamp())).any())
-    return [str(x.date()) for x in low if not known(x.tz_localize("UTC"))], [str(x.date()) for x in low]
+    seen = gaps[gaps.state == "observed"]
+
+    def whole(x):
+        a = x.timestamp()
+        return all((np.minimum(f.end, a + H.DAY) - np.maximum(f.start, a)).clip(lower=0).sum() == H.DAY for f in (seen[seen.feed == n] for n in ("wsprdaemon_spots", "wsprdaemon_noise")))
+    return [str(x.date()) for x in low if whole(x.tz_localize("UTC"))], [str(x.date()) for x in low]
 
 
 def frozen(root, sha):

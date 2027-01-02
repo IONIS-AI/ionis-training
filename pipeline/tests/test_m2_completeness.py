@@ -5,6 +5,7 @@ import json
 import shutil
 import sys
 import tempfile
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -91,7 +92,7 @@ W0 = 2800 * 7
 
 
 def ten(d, silent=False, square="FN42", other=True, noise=-140.0, gap=0, days=14):
-    return [{"device": d, "day": W0 + i, "cycles": 700, "passing": 0 if silent else 700, "gap": gap, "heard": not silent, "other_band": other, "noise": noise, "square": square} for i in range(days)]
+    return [{"device": d, "day": W0 + i, "cycles": 700, "passing": 0 if silent else 700, "gap": gap, "heard": not silent, "other_band": other, "noise": noise, "readings": 700, "square": square} for i in range(days)]
 
 
 hears = {d: set(range(W0, W0 + 14)) for d in range(1, 20)}
@@ -103,6 +104,7 @@ check("with the same noise they aren't, and the limit stays", K.second_way([*liv
 never = [{**x, "passing": 0} for d in range(100, 400) for x in ten(d, silent=True)]
 r = K.second_way([*live, *dead(-140, 9), *never], hears)
 check("receivers that never pass can't make a wrong rule look right", (r["says_working_when_it_wasnt"], r["receivers_silent"], r["receivers_with_no_usual_noise"], r["decision"]), (1.0, 9, 300, "the 14-day limit stays"))
+check("nor can silent days with too few noise readings", K.second_way([*live, *[{**x, "readings": 359} if not x["heard"] else x for x in dead(-150)]], hears)["receivers_silent"], 0)
 check("nor make up the 8", K.second_way([*live, *dead(-150, 7), *never], hears)["decision"], "the 14-day limit stays")
 check("7 silent receivers are too few", K.second_way([*live, *dead(-150, 7)], hears)["decision"], "the 14-day limit stays")
 check("none near enough to say", K.second_way([*live, *dead(-150, square="JN58")], hears)["receivers_silent"], 0)
@@ -165,11 +167,13 @@ C.put(pd.DataFrame({"device": [1, 2, 3], "site": [1, 2, 3]}), reads / "sites-of-
 for d in days:
     lose = d == dt.date(2025, 9, 25)
     hr = range(24)
-    C.put(pd.DataFrame([(a, 107, "main", "WSPR-2", h, 0, 60, 50, 0, 10 if lose and a == 1 else 0, str(d)) for a in (1, 2, 3) for h in hr], columns=["site", "band", "segment", "mode", "hour", "early", "n", "linked", "other_form", "lost", "day"]), reads / f"read1/{d}.sites.parquet")
+    ten_m = [(1, 105, "main", "WSPR-2", h, 0, 40, 40, 0, 0, str(d)) for h in hr]      # a band with no trials
+    C.put(pd.DataFrame([(a, 107, "main", "WSPR-2", h, 0, 60, 50, 0, 10 if lose and a == 1 else 0, str(d)) for a in (1, 2, 3) for h in hr] + ten_m, columns=["site", "band", "segment", "mode", "hour", "early", "n", "linked", "other_form", "lost", "day"]), reads / f"read1/{d}.sites.parquet")
     C.put(pd.DataFrame([(a, a, 107, "main", "WSPR-2", h, 0, 50, str(d)) for a in (1, 2, 3) for h in hr], columns=["device", "site", "band", "segment", "mode", "hour", "early", "n", "day"]), reads / f"read1/{d}.devices.parquet")
     C.put(pd.DataFrame([(a, h, "wspr", 1 + (h == 3), 0, 50, str(d)) for a in (1, 2, 3) for h in hr], columns=["device", "hour", "side", "known", "without", "n", "day"]), reads / f"read1/{d}.generations.parquet")
     C.put(pd.DataFrame([(a, 107, "main", h, 0, 1, 50, 4, str(d)) for a in (1, 2, 3) for h in hr], columns=["site", "band", "segment", "hour", "early", "listening", "n", "missing", "day"]), reads / f"read1/{d}.uploads.parquet")
 C.READ1, C.READ2, C.READ3, C.reject_months = days, days[:1], days[:1], lambda: [dt.date(2025, 9, 1)]
+C.note(reads / "trial.json", {"passed": True}, [reads / "sites-of-receivers.parquet"])
 (reads / "inputs.json").write_text(json.dumps({"queries": C.MADE_BY, "extract": sha, "sealed": "s"}))
 for d in days:
     C.note(reads / f"read1/{d}.json", {}, [reads / f"read1/{d}.{k}.parquet" for k in C.PARTS])
@@ -230,6 +234,10 @@ check("every question has an answer", sorted(k.split()[0] for k in res), sorted(
 check("rule W: 8 % missing, and all of the year's rows", (res["Q2 WsprDaemon decodes WSPRnet lacks"]["rule W: over 5 %"], res["Q2 WsprDaemon decodes WSPRnet lacks"]["to KI7MT: over a tenth of a band's year"]), ([("2025-09", 107), ("2025-10", 107)], [("2025", 107, 1.0)]))
 check("who the two are", res["Q6 who the two are"]["of those passing DC5, share that would fail"], [{"band": 107, "state": "decoded", "trials": 100, "no_sender": 0.1, "stations": 0.1, "squares": 0.1}])
 check("the extract's own decision is the base, the differences apart", res["Q6 who the two are"]["two by the same rule, where the extract says one"], 5)
+q1 = defaultdict(int)
+for x in res["Q1 WSPRnet decodes WsprDaemon lacks"]["by band and month"]:
+    q1[x["band"]] += x["decodes"]
+check("Q1 holds every band of an hour with trials", dict(q1), {105: 22 * 24 * 40, 107: 22 * 24 * 60 * 3})
 stay = res["rule L"]["lost decodes that stay, by band and year"]
 check("the lost hours are out of what stays", stay, [{"year": "2025", "band": 107, "decodes": 3 * 24 * 22 * 60 - 24 * 60, "lost": 0, "share": 0.0}])
 q9 = res["Q9 coverage"]["Tier A, trials"]
@@ -241,8 +249,10 @@ d = pd.DataFrame([(str(x.date()), 10, 720) for x in pd.date_range("2025-04-01", 
 d.loc[d.day.between("2025-05-10", "2025-05-12"), "receivers"] = 1
 C.FIRST, C.LAST = dt.date(2025, 4, 1), dt.date(2025, 6, 30)
 e = int(dt.datetime(2025, 5, 11, tzinfo=dt.timezone.utc).timestamp())
-g = pd.DataFrame([("wsprdaemon_spots", e, e + 3600, "gap")], columns=["feed", "start", "end", "state"])
+a, z = e - 86400 * 60, e + 86400 * 60
+g = pd.DataFrame([("wsprdaemon_spots", a, e, "observed"), ("wsprdaemon_spots", e, e + 3600, "gap"), ("wsprdaemon_spots", e + 3600, z, "observed"), ("wsprdaemon_noise", a, z, "observed")], columns=["feed", "start", "end", "state"])
 check("thin days, and those the register doesn't show", K.thin(d, g), (["2025-05-10", "2025-05-12"], ["2025-05-10", "2025-05-11", "2025-05-12"]))
+check("a feed the register says nothing of isn't called observed", K.thin(d, g[g.feed == "wsprdaemon_spots"])[0], [])
 
 shutil.rmtree(tmp)
 print(f"\n{bad} failures" if bad else "\nall pass")
